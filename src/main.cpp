@@ -1,6 +1,8 @@
 #include <cstdlib>
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -9,6 +11,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <htm_flow/config_loader.hpp>
+#include <htm_gui/snapshot.hpp>
 
 #include "diagnostics/layer_metrics.hpp"
 #include "encoders/scalar_encoder.hpp"
@@ -40,6 +43,9 @@ void usage(const char* prog) {
       << "Options:\n"
       << "  --steps  N      Number of input steps to process (default: whole file/word list)\n"
       << "  --epochs N      Number of passes through the text file (default: 1)\n"
+      << "  --swap-input FILE\n"
+      << "                 Swap to this input file at --swap-at (default: 1000)\n"
+      << "  --swap-at N     Timestep to swap input streams when --swap-input is set\n"
       << "  --gui           Launch the htm_gui debugger for visualization\n"
       << "  --theme MODE    GUI theme: light|dark (CLI overrides YAML gui.theme)\n"
       << "  --log           Print per-step logging (character, epoch, accuracy)\n"
@@ -50,6 +56,105 @@ void usage(const char* prog) {
       << "  " << prog << " --input data/hello.txt --config configs/default_text.yaml --gui\n"
       << "  " << prog << " --input data/hello.txt --config configs/small_text.yaml --epochs 10 --log\n";
 }
+
+class PooledRepresentationAccumulator {
+public:
+  void add(const htm_gui::Snapshot& snap) {
+    if (snap.cells_per_column <= 0 || snap.column_cell_masks.empty()) {
+      return;
+    }
+
+    const std::size_t bits_per_snapshot =
+        snap.column_cell_masks.size() * static_cast<std::size_t>(snap.cells_per_column);
+    if (union_bits_.size() != bits_per_snapshot) {
+      union_bits_.assign(bits_per_snapshot, 0);
+      prev_bits_.clear();
+    }
+
+    std::vector<std::uint8_t> current(bits_per_snapshot, 0);
+    for (std::size_t col = 0; col < snap.column_cell_masks.size(); ++col) {
+      const auto learning = snap.column_cell_masks[col].learning;
+      for (int cell = 0; cell < snap.cells_per_column && cell < 64; ++cell) {
+        if ((learning & (std::uint64_t{1} << cell)) != 0) {
+          const std::size_t idx = col * static_cast<std::size_t>(snap.cells_per_column) +
+                                  static_cast<std::size_t>(cell);
+          current[idx] = 1;
+          union_bits_[idx] = 1;
+        }
+      }
+    }
+
+    if (!prev_bits_.empty() && prev_bits_.size() == current.size()) {
+      const int prev_active = count_active(prev_bits_);
+      if (prev_active > 0) {
+        ++temporal_pairs_;
+        temporal_overlap_sum_ += intersection_count(prev_bits_, current) /
+                                 static_cast<double>(prev_active);
+      }
+    }
+    prev_bits_ = std::move(current);
+    ++samples_;
+  }
+
+  int samples() const { return samples_; }
+  int active_bits() const { return count_active(union_bits_); }
+  double temporal_pooling() const {
+    if (temporal_pairs_ == 0) return 0.0;
+    return temporal_overlap_sum_ / static_cast<double>(temporal_pairs_);
+  }
+  const std::vector<std::uint8_t>& representation() const { return union_bits_; }
+
+  static int count_active(const std::vector<std::uint8_t>& bits) {
+    int total = 0;
+    for (std::uint8_t bit : bits) {
+      if (bit != 0) ++total;
+    }
+    return total;
+  }
+
+  static int intersection_count(const std::vector<std::uint8_t>& a,
+                                const std::vector<std::uint8_t>& b) {
+    const std::size_t n = std::min(a.size(), b.size());
+    int total = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (a[i] != 0 && b[i] != 0) ++total;
+    }
+    return total;
+  }
+
+  static int union_count(const std::vector<std::uint8_t>& a,
+                         const std::vector<std::uint8_t>& b) {
+    const std::size_t n = std::max(a.size(), b.size());
+    int total = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const bool abit = i < a.size() && a[i] != 0;
+      const bool bbit = i < b.size() && b[i] != 0;
+      if (abit || bbit) ++total;
+    }
+    return total;
+  }
+
+  static double overlap_a_to_b(const std::vector<std::uint8_t>& a,
+                               const std::vector<std::uint8_t>& b) {
+    const int active_a = count_active(a);
+    if (active_a == 0) return 0.0;
+    return intersection_count(a, b) / static_cast<double>(active_a);
+  }
+
+  static double jaccard(const std::vector<std::uint8_t>& a,
+                        const std::vector<std::uint8_t>& b) {
+    const int uni = union_count(a, b);
+    if (uni == 0) return 0.0;
+    return intersection_count(a, b) / static_cast<double>(uni);
+  }
+
+private:
+  std::vector<std::uint8_t> union_bits_;
+  std::vector<std::uint8_t> prev_bits_;
+  int samples_{0};
+  int temporal_pairs_{0};
+  double temporal_overlap_sum_{0.0};
+};
 
 /// Parse the text/encoder sections from the YAML config.
 /// These are chat_htm-specific keys that htm_flow's loader silently ignores.
@@ -120,9 +225,11 @@ chat_htm::WordRowEncoder::Params parse_word_row_encoder_params(const std::string
 
 int main(int argc, char* argv[]) {
   std::string input_file;
+  std::string swap_input_file;
   std::string config_file;
   int steps = -1;    // -1 means "whole file"
   int epochs = 1;
+  int swap_at = 1000;
   bool use_gui = false;
   bool log = false;
   std::string cli_theme;
@@ -151,6 +258,11 @@ int main(int argc, char* argv[]) {
       input_file = argv[++i];
       continue;
     }
+    if (arg == "--swap-input") {
+      if (i + 1 >= argc) { std::cerr << "--swap-input requires a file path\n"; return 2; }
+      swap_input_file = argv[++i];
+      continue;
+    }
     if (arg == "--config") {
       if (i + 1 >= argc) { std::cerr << "--config requires a file path\n"; return 2; }
       config_file = argv[++i];
@@ -164,6 +276,11 @@ int main(int argc, char* argv[]) {
     if (arg == "--epochs") {
       if (i + 1 >= argc) { std::cerr << "--epochs requires a number\n"; return 2; }
       epochs = std::atoi(argv[++i]);
+      continue;
+    }
+    if (arg == "--swap-at") {
+      if (i + 1 >= argc) { std::cerr << "--swap-at requires a number\n"; return 2; }
+      swap_at = std::atoi(argv[++i]);
       continue;
     }
     if (arg == "--theme") {
@@ -182,6 +299,10 @@ int main(int argc, char* argv[]) {
   if (input_file.empty() || config_file.empty()) {
     std::cerr << "Error: --input and --config are required.\n\n";
     usage(argv[0]);
+    return 2;
+  }
+  if (!swap_input_file.empty() && swap_at < 0) {
+    std::cerr << "Error: --swap-at must be >= 0.\n";
     return 2;
   }
 
@@ -212,6 +333,9 @@ int main(int argc, char* argv[]) {
   std::cout << "Config:  " << config_file << " (" << region_cfg.layers.size() << " layer"
             << (region_cfg.layers.size() > 1 ? "s" : "") << ")\n";
   std::cout << "Input:   " << input_file << "\n";
+  if (!swap_input_file.empty()) {
+    std::cout << "Swap:    " << swap_input_file << " at timestep " << swap_at << "\n";
+  }
   std::unique_ptr<chat_htm::TextRuntime> runtime;
   std::string name = std::filesystem::path(config_file).stem().string();
   try {
@@ -243,6 +367,15 @@ int main(int argc, char* argv[]) {
   } catch (const std::exception& e) {
     std::cerr << "Error creating runtime: " << e.what() << "\n";
     return 1;
+  }
+
+  if (!swap_input_file.empty()) {
+    try {
+      runtime->schedule_input_swap(swap_input_file, swap_at);
+    } catch (const std::exception& e) {
+      std::cerr << "Error scheduling input swap: " << e.what() << "\n";
+      return 2;
+    }
   }
 
   // Compute total steps
@@ -283,6 +416,8 @@ int main(int argc, char* argv[]) {
       runtime_schedule.empty() ? -1 : runtime_schedule.front().at_timestep;
   LayerMetrics pre_override_metrics;
   LayerMetrics post_override_metrics;
+  PooledRepresentationAccumulator pre_swap_pooled;
+  PooledRepresentationAccumulator post_swap_pooled;
   for (int i = 0; i < total_steps; ++i) {
     try {
       runtime->step(1);
@@ -299,6 +434,13 @@ int main(int argc, char* argv[]) {
         (input_size > 0 && runtime->input_total_steps() > 0)
             ? static_cast<int>((runtime->input_total_steps() - 1) % static_cast<std::size_t>(input_size))
             : -1;
+    if (!swap_input_file.empty()) {
+      if (runtime->timestep() <= swap_at) {
+        pre_swap_pooled.add(layer_snapshot);
+      } else {
+        post_swap_pooled.add(layer_snapshot);
+      }
+    }
     if (first_override_timestep >= 0 && runtime->timestep() > first_override_timestep) {
       post_override_metrics.add(layer_snapshot,
                                 measured.burst_columns_time(),
@@ -331,8 +473,40 @@ int main(int argc, char* argv[]) {
   std::cout << "\nDone. " << total_steps << " steps processed.\n";
   std::cout << "Final prediction accuracy: "
             << (runtime->prediction_accuracy() * 100.0) << "%\n";
-  pre_override_metrics.print(std::cout, "Pre-override metrics", measured_layer);
-  post_override_metrics.print(std::cout, "Post-override metrics", measured_layer);
+  if (first_override_timestep >= 0) {
+    pre_override_metrics.print(std::cout, "Pre-override metrics", measured_layer);
+    post_override_metrics.print(std::cout, "Post-override metrics", measured_layer);
+  } else {
+    pre_override_metrics.print(std::cout, "Run metrics", measured_layer);
+  }
+  if (!swap_input_file.empty()) {
+    const auto& a = pre_swap_pooled.representation();
+    const auto& b = post_swap_pooled.representation();
+    const int intersection = PooledRepresentationAccumulator::intersection_count(a, b);
+    const int uni = PooledRepresentationAccumulator::union_count(a, b);
+    std::cout << std::fixed << std::setprecision(4);
+    std::cout << "Input-swap temporal pooling stats"
+              << " layer=" << measured_layer
+              << " swap_at=" << swap_at
+              << " pre_samples=" << pre_swap_pooled.samples()
+              << " post_samples=" << post_swap_pooled.samples()
+              << " pre_active_bits=" << pre_swap_pooled.active_bits()
+              << " post_active_bits=" << post_swap_pooled.active_bits()
+              << " shared_bits=" << intersection
+              << " union_bits=" << uni
+              << " pre_to_post_similarity="
+              << PooledRepresentationAccumulator::overlap_a_to_b(a, b)
+              << " post_to_pre_similarity="
+              << PooledRepresentationAccumulator::overlap_a_to_b(b, a)
+              << " jaccard_similarity="
+              << PooledRepresentationAccumulator::jaccard(a, b)
+              << " pre_within_temporal_pooling="
+              << pre_swap_pooled.temporal_pooling()
+              << " post_within_temporal_pooling="
+              << post_swap_pooled.temporal_pooling()
+              << "\n";
+    std::cout.unsetf(std::ios::floatfield);
+  }
 
   return 0;
 }

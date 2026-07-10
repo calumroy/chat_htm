@@ -45,6 +45,10 @@ All examples assume you are in the project root (not `build/`).
 # Word-row mode: one word per step, one row per letter position
 ./build/chat_htm --input tests/test_data/simple_sentences.txt --config configs/word_rows_text.yaml --epochs 20 --log
 
+# Word-row input-swap experiment: train on one sentence stream until t=1000,
+# swap to a related stream, stop at t=2000, and print top-layer pooling stats
+./build/chat_htm --input tests/test_data/simple_sentences.txt --swap-input tests/test_data/simple_sentences_variant.txt --swap-at 1000 --config configs/word_rows_2layer_text.yaml --steps 2000 --log
+
 # Process a specific number of steps
 ./build/chat_htm --input tests/test_data/alphabet.txt --config configs/small_text.yaml --steps 500
 
@@ -60,6 +64,8 @@ All examples assume you are in the project root (not `build/`).
 | `--config FILE` | Path to a YAML config file (required) |
 | `--steps N` | Number of character steps (default: entire file) |
 | `--epochs N` | Number of passes through the file (default: 1) |
+| `--swap-input FILE` | Swap to another input file during the run |
+| `--swap-at N` | Timestep for `--swap-input` (default: 1000) |
 | `--gui` | Launch the htm_gui visual debugger |
 | `--theme MODE` | GUI theme: `light` or `dark` (overrides YAML `gui.theme`) |
 | `--log` | Print per-step progress and accuracy |
@@ -100,9 +106,14 @@ The htm_gui Qt6 debugger lets you visualize the HTM network as it processes text
 # Word-row mode in GUI
 ./run_gui.sh --input tests/test_data/simple_sentences.txt --config configs/word_rows_text.yaml --epochs 20 --log
 
+# Word-row input-swap experiment in GUI
+./run_gui.sh --input tests/test_data/simple_sentences.txt --swap-input tests/test_data/simple_sentences_variant.txt --swap-at 1000 --config configs/word_rows_2layer_text.yaml --log --theme dark
+
 # Your own text file
 ./run_gui.sh --input mydata.txt --config configs/default_text.yaml --epochs 10
 ```
+
+When the runtime has text input files, the GUI `Input` dropdown includes the whole file plus each non-empty line as a selectable sentence. With `--swap-input`, both the original and swap file sentences are available, so you can switch streams manually while stepping.
 
 If you have Qt6 installed locally and prefer a native build:
 ```bash

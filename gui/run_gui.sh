@@ -31,6 +31,7 @@ Examples:
   ./gui/run_gui.sh --input tests/test_data/hello_world.txt --config configs/small_text.yaml
   ./gui/run_gui.sh --input tests/test_data/hello_world.txt --config configs/small_text.yaml --theme dark
   ./gui/run_gui.sh --input tests/test_data/alphabet.txt --config configs/default_text.yaml --log
+  ./gui/run_gui.sh --input tests/test_data/simple_sentences.txt --swap-input tests/test_data/simple_sentences_variant.txt --swap-at 1000 --config configs/word_rows_2layer_text.yaml --log --theme dark
   ./gui/run_gui.sh --input mydata.txt --config configs/default_text.yaml --epochs 10
 
 Building the image:

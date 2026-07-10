@@ -52,8 +52,8 @@ public:
   int num_segments(int column_x, int column_y, int cell) const override;
   htm_gui::DistalSynapseQuery query_distal(int column_x, int column_y, int cell, int segment) const override;
   std::vector<htm_gui::InputSequence> input_sequences() const override;
-  int input_sequence() const override { return 0; }
-  void set_input_sequence(int /*id*/) override {}
+  int input_sequence() const override { return active_input_id_; }
+  void set_input_sequence(int id) override;
   int activation_threshold() const override;
   std::string name() const override;
   int timestep() const override { return region_ ? region_->timestep() : 0; }
@@ -87,6 +87,9 @@ public:
   void set_log_text(bool enabled) { log_text_ = enabled; }
   bool log_text() const { return log_text_; }
 
+  /// Swap to a second input source before the step whose timestep equals at_timestep.
+  void schedule_input_swap(std::string path, int at_timestep);
+
   /// Schedule runtime config patches to apply before matching timesteps.
   void set_runtime_schedule(std::vector<htm_flow::RuntimeParameterScheduleEntry> schedule);
 
@@ -95,12 +98,24 @@ public:
   double prediction_accuracy() const;
 
 private:
+  struct TextInputOption {
+    int id{0};
+    std::string name;
+    std::string source;
+    std::string text;
+    bool in_memory{false};
+  };
+
   /// Print a readable character (replace control chars with spaces/dots).
   static char printable(char c);
   /// Build a context string showing surrounding text with current char highlighted.
   std::string text_context() const;
   /// Build a context string showing surrounding words with current word highlighted.
   std::string word_context() const;
+  void register_input_file(const std::string& path, const std::string& label);
+  void add_input_option(std::string name, std::string source, std::string text, bool in_memory);
+  void switch_to_input_option(const TextInputOption& option);
+  void apply_due_input_swap();
   void apply_due_runtime_patches();
 
   std::unique_ptr<htm_flow::HTMRegion> region_;
@@ -112,6 +127,13 @@ private:
   std::string name_;
   int active_layer_idx_{0};
   bool log_text_{false};
+  std::vector<TextInputOption> input_options_;
+  int active_input_id_{0};
+  int next_input_option_id_{0};
+  int swap_input_option_id_{-1};
+  std::string swap_input_path_;
+  int swap_input_at_timestep_{-1};
+  bool input_swap_applied_{false};
   std::vector<htm_flow::RuntimeParameterScheduleEntry> runtime_schedule_;
   std::size_t next_runtime_override_{0};
 
