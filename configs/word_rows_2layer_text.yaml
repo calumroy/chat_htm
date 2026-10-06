@@ -50,7 +50,6 @@ layers:
       permanence_dec: 0.04
     temporal_pooling:
       enabled: false
-      delay_length: 1
 
   # Layer 1 - Abstraction layer with wide receptive fields over Layer 0.
   # pot_width covers the full column width (168) and pot_height covers all
@@ -91,8 +90,6 @@ layers:
       permanence_dec: 0.04
     temporal_pooling:
       enabled: true
-      enable_persistence: false
-      delay_length: 16
       spatial_permanence_inc: 0.12
       active_predict_proximal_scale: 0.25
       post_active_proximal_scale: 0.5

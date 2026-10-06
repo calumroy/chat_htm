@@ -54,4 +54,3 @@ layers:
       permanence_dec: 0.04
     temporal_pooling:
       enabled: false
-      delay_length: 1

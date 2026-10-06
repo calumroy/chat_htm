@@ -21,8 +21,6 @@ layers:
   - {}
   - temporal_pooling:
       enabled: true
-      enable_persistence: true
-      delay_length: 8
       spatial_permanence_inc: 0.04
       active_predict_proximal_scale: 0.25
       post_active_proximal_scale: 0.1

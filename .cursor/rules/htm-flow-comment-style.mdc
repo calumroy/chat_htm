@@ -32,7 +32,7 @@ Example:
 // Good: says the behavior, the setting that causes it, and the actual effects.
 // If distal learning is off (by setting `seq_permanence_inc <= 0`),
 // record newly learning cells and reset active-predict support counts.
-// Do not update distal synapses or persistence.
+// Do not update distal synapses.
 
 // Bad: vague and incomplete.
 // If distal learning is off, do some bookkeeping.

@@ -52,7 +52,6 @@ layers:
       permanence_dec: 0.05
     temporal_pooling:
       enabled: false
-      delay_length: 4
       spatial_permanence_inc: 0.01
       sequence_permanence_inc: 0.01
 
@@ -82,6 +81,5 @@ layers:
       activation_threshold: 6
     temporal_pooling:
       enabled: true
-      delay_length: 4
       spatial_permanence_inc: 0.01
       sequence_permanence_inc: 0.01
