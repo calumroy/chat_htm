@@ -23,18 +23,20 @@ layers:
       enabled: true
       spatial_permanence_inc: 0.04
       active_predict_proximal_scale: 0.25
-      post_active_proximal_scale: 0.1
+      prev_predict_proximal_scale: 0.1
       sequence_permanence_inc: 0.2
       sequence_permanence_dec: 0.004
 ```
 
-For safer delayed temporal pooling, use `spatial_permanence_inc` as the local TP
-proximal reinforcement knob. It only reinforces columns that had active-predict
-support in the previous temporal pooler distal update.
+`spatial_permanence_inc` is the base TP proximal learning rate. Both scale
+settings multiply it.
 
-Use the proximal scale knobs to choose which local TP evidence is allowed to
-change proximal permanence. `active_predict_proximal_scale` is the safest path;
-`post_active_proximal_scale` is the one-step bridge after a correct activation.
+`active_predict_proximal_scale` strengthens inputs a column already wins for.
+It does not create pooling across inputs.
+
+`prev_predict_proximal_scale` teaches a column the input it was predicted for
+at `t-1` but lost at `t`. This is the setting that makes one column win across
+several sequence positions. See `htm_flow/docs/TEMPORAL_POOLING_CONFIG.md`.
 
 Run it like any other config:
 
