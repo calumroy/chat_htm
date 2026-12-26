@@ -101,16 +101,17 @@ struct LayerWindowMetrics {
   double mean_learning_fraction = 0.0;
 };
 
-int popcount64(std::uint64_t value) {
-  return __builtin_popcountll(value);
-}
-
 LayerWindowMetrics sample_layer_window(TextRuntime& rt, int layer_idx, int steps) {
   LayerWindowMetrics out;
+  const auto& layer = rt.region().layer(layer_idx);
   for (int i = 0; i < steps; ++i) {
     rt.step(1);
-    const auto snap = rt.region().layer(layer_idx).snapshot();
+    const auto snap = layer.snapshot();
+    const auto& bursts = layer.burst_columns_time();
+    const auto& predictions = layer.predict_cells_time();
+    const int cells = layer.config().cells_per_column;
     const int active_cols = static_cast<int>(snap.active_column_indices.size());
+    EXPECT_GT(active_cols, 0) << "No winners at step " << snap.timestep;
     if (active_cols <= 0) {
       continue;
     }
@@ -123,11 +124,17 @@ LayerWindowMetrics sample_layer_window(TextRuntime& rt, int layer_idx, int steps
         continue;
       }
       const auto& masks = snap.column_cell_masks[static_cast<std::size_t>(idx)];
-      if (popcount64(masks.active) > 1) {
+      // Several cells can predict correctly without a burst.
+      if (bursts[2 * idx] == snap.timestep || bursts[2 * idx + 1] == snap.timestep) {
         ++bursting_cols;
       }
-      if (masks.predictive != 0) {
-        ++predictive_cols;
+      // Predictions made now apply to the next input.
+      for (int cell = 0; cell < cells; ++cell) {
+        const int slot = 2 * (idx * cells + cell);
+        if (predictions[slot] == snap.timestep - 1 || predictions[slot + 1] == snap.timestep - 1) {
+          ++predictive_cols;
+          break;
+        }
       }
       if (masks.learning != 0) {
         ++learning_cols;
@@ -361,6 +368,8 @@ TEST(TextHTMIntegration, RuntimeEnableTemporalPoolingDoesNotSpikeLayer1Bursting)
   htm_flow::HTMRegionConfig cfg;
   ASSERT_NO_THROW(cfg = htm_flow::load_region_config(config_path));
   ASSERT_EQ(cfg.layers.size(), 2u);
+  cfg.layers[0].random_seed = 123u;
+  cfg.layers[1].random_seed = 124u;
   cfg.layers[1].temp_enabled = false;
   cfg.layers[1].temp_spatial_permanence_inc = 0.0f;
   cfg.layers[1].temp_sequence_permanence_inc = 0.08f;
@@ -421,6 +430,8 @@ TEST(TextHTMIntegration, AlwaysOnTemporalPoolingDoesNotRaiseLayer1BurstingVsNoTP
   htm_flow::HTMRegionConfig cfg_off;
   ASSERT_NO_THROW(cfg_off = htm_flow::load_region_config(config_path));
   ASSERT_EQ(cfg_off.layers.size(), 2u);
+  cfg_off.layers[0].random_seed = 123u;
+  cfg_off.layers[1].random_seed = 124u;
   cfg_off.layers[1].temp_enabled = false;
 
   htm_flow::HTMRegionConfig cfg_on = cfg_off;
@@ -467,6 +478,8 @@ TEST(TextHTMIntegration, StrongTemporalPoolingDoesNotRaiseLayer1BurstingVsNoTP) 
   htm_flow::HTMRegionConfig cfg_off;
   ASSERT_NO_THROW(cfg_off = htm_flow::load_region_config(config_path));
   ASSERT_EQ(cfg_off.layers.size(), 2u);
+  cfg_off.layers[0].random_seed = 123u;
+  cfg_off.layers[1].random_seed = 124u;
   cfg_off.layers[1].temp_enabled = false;
 
   htm_flow::HTMRegionConfig cfg_on = cfg_off;
