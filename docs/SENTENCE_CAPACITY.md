@@ -17,10 +17,22 @@ after “warm”, up from 0/15 with the previous allocation rule. No two animals
 shared a learning pattern at “likes” or “warm”. Two columns still burst at
 “likes”. Layer 0 also scored 15/15 after 60 passes and in the second shuffle.
 
-Layer 1 still struggles. After 20 passes, pooling raised its score after
-“likes” from 5/15 to 11/15 but reduced its score after “warm” from 10/15
-to 5/15. With pooling on for 60 passes, it scored 0/15 and 3/15 respectively.
-These scores rank known endings. They do not show reliable two-step generation.
+Layer 1 now keeps its two-word prediction after extended training:
+
+- After 20 passes, pooling raised the score after “likes” from 5/15 to
+  12/15 but reduced the score after “warm” from 10/15 to 8/15.
+- After 60 passes with pooling, the scores were 13/15 and 9/15. The previous
+  rule scored 0/15 and 3/15. Carrying the winners at “likes” forward instead
+  of using the prediction scored 0/15.
+- The pooled suffix is a different test. Immediately after the animal,
+  Layer 1 identified the right suffix only 2/15 times after 20 passes,
+  down from 8/15. After 60 passes it scored 1/15. Once the words arrived,
+  their repeated winners identified the suffix 15/15 times in both runs.
+  All three reference pools were nonempty.
+
+The layer can distinguish these suffixes after seeing them. It cannot yet
+predict the whole pool reliably. Ranking three known endings does not show
+that the network can generate the next two words in order.
 
 ## Harder sentences
 
@@ -31,13 +43,15 @@ and two training orders (42 and 91). The evaluation order stayed fixed.
   “small cat likes soft food with warm milk”. Layer 0 improved from 1/30
   to 20/30. It scored 15/15 in one order and 5/15 in the other. In the
   weaker run the first shared learning pattern appeared at “food”.
+  With the updated pooler, Layer 1 scored 13/15 and 12/15 just before the
+  ending, but only 4/15 and 0/15 two words ahead.
 - [Animal and verb pairs](../tests/test_data/sentence_capacity_pairs.txt):
   neither “cat” nor “eats” alone identifies the ending. Layer 0 improved
   from 0/40 to 20/40. It learned both “hides” endings in one order and
-  both “eats” endings in the other.
+  both “eats” endings in the other. Layer 1 scored 8/20 and 12/20.
 - Four short sentences (order 42): Layer 0 scored 0/20 with either rule.
   With the new rule, all 20 attempts tied despite no bursts at “likes”
-  or “warm”. Low bursting alone does not establish correct prediction.
+  or “warm”. Layer 1 scored 6/20 and 25.8% of its winners burst on average.
 
 ## What changed
 
@@ -56,6 +70,9 @@ and two training orders (42 and 91). The evaluation order stayed fixed.
 - Layer 0 loses permanence more slowly on alternatives that did not occur.
   Layer 1 requires nine distinct targets and learns new proximal inputs more
   slowly. The number of columns, cells and segments has not increased.
+- The [temporal pooler](../htm_flow/docs/TEMPORAL_POOLER.md) no longer
+  changes segments claimed by sequence memory. A predicted column that loses
+  learns at half rate unless it had a new predicted win on the preceding step.
 
 ## Run the experiments
 
@@ -65,6 +82,7 @@ test run by default. The latter still fails on bursts and Layer 1 predictions.
 ```bash
 cmake --build build --target chat_htm_tests
 ./build/chat_htm_tests --gtest_filter=TextHTMIntegration.LayerZeroKeepsAnimalContextsSeparate
+./build/chat_htm_tests --gtest_filter='*ExtendedPooling*:*DelayedProfilePools*'
 ./build/chat_htm_tests --gtest_filter=TextHTMIntegration.RemembersAnimalAcrossTwoSharedWords
 
 # Compare the three sentences with the control.
@@ -87,6 +105,12 @@ The experiment records each ending's winning columns on the last training
 pass. Before the final word, it ranks the endings by the fraction of their recorded
 columns predicted. A tie for first place or no match counts as a miss.
 Learning continues during the five scoring passes. The recorded sets stay fixed.
+
+`pooled suffix after animal` scores predictions before the remaining words.
+`observed suffix` uses columns that actually won at least twice in those
+words. Both compare against the same reference pools from training.
+`carried winners` ranks endings using current winners instead of predictions
+two words before the end. `mean burst fraction` includes every scored word.
 
 Read scores in file order. `4 5` means four correct predictions for “milk”
 and five for “soup”. A layer scores `learned` only if **every** ending scores

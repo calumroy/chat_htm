@@ -103,6 +103,7 @@ WordRowEncoder::Params parse_word_row_encoder_params(const std::string& config_p
 
 struct LayerWindowMetrics {
   double mean_burst_fraction = 0.0;
+  double mean_retention = 0.0;
   double mean_predictive_fraction = 0.0;
   double mean_learning_fraction = 0.0;
 };
@@ -111,8 +112,15 @@ LayerWindowMetrics sample_layer_window(TextRuntime& rt, int layer_idx, int steps
   LayerWindowMetrics out;
   const auto& layer = rt.region().layer(layer_idx);
   for (int i = 0; i < steps; ++i) {
+    const auto previous = layer.active_column_indices();
     rt.step(1);
     const auto snap = layer.snapshot();
+    if (!previous.empty()) {
+      const auto retained = std::count_if(previous.begin(), previous.end(), [&](int col) {
+        return snap.column_cell_masks[col].active != 0;
+      });
+      out.mean_retention += static_cast<double>(retained) / previous.size();
+    }
     const auto& bursts = layer.burst_columns_time();
     const auto& predictions = layer.predict_cells_time();
     const int cells = layer.config().cells_per_column;
@@ -154,6 +162,7 @@ LayerWindowMetrics sample_layer_window(TextRuntime& rt, int layer_idx, int steps
 
   if (steps > 0) {
     out.mean_burst_fraction /= static_cast<double>(steps);
+    out.mean_retention /= steps;
     out.mean_predictive_fraction /= static_cast<double>(steps);
     out.mean_learning_fraction /= static_cast<double>(steps);
   }
@@ -429,6 +438,37 @@ TEST(TextHTMIntegration, RuntimeEnableTemporalPoolingDoesNotSpikeLayer1Bursting)
       << before_enable.mean_learning_fraction << " after=" << after_enable.mean_learning_fraction;
 }
 
+TEST(TextHTMIntegration, DelayedProfilePoolsWithoutSustainedBursting) {
+  // 1. Apply the shipped override after 1,000 words. Check the next 100.
+  // 2. Keep learning. Compare the last 100 of 2,000 words with the pre-switch window.
+  // Pass: retention rises by >=25 percentage points and bursts stay <=10% in both windows.
+  const auto dir = test_data_dir() + "/../../configs/";
+  const auto path = dir + "word_rows_2layer_delayed_temporal_pooling_text.yaml";
+  auto cfg = htm_flow::load_region_config(path);
+  ASSERT_EQ(cfg.layers.size(), 2u);
+  const auto params = parse_word_row_encoder_params(
+      path, cfg.layers[0].num_input_rows, cfg.layers[0].num_input_cols);
+  auto words = std::make_unique<WordChunker>(
+      WordChunker::from_string("small cat likes warm milk small dog likes warm soup "));
+  TextRuntime rt(cfg, std::move(words), WordRowEncoder(params));
+  rt.step(900);
+  const auto before = sample_layer_window(rt, 1, 100);
+  ASSERT_EQ(rt.timestep(), 1000);
+  ASSERT_FALSE(rt.region().layer(1).config().temp_enabled);
+  const auto result = rt.apply_runtime_patch_file(
+      dir + "overrides/word_rows_2layer_enable_temporal_pooling.yaml");
+  ASSERT_TRUE(result.ok) << result.message;
+  ASSERT_TRUE(rt.region().layer(1).config().temp_enabled);
+  const auto start = sample_layer_window(rt, 1, 100);
+  rt.step(800);
+  const auto late = sample_layer_window(rt, 1, 100);
+  std::cout << "Layer 1 retention before/late: " << before.mean_retention << "/" << late.mean_retention
+            << " bursts start/late: " << start.mean_burst_fraction << "/" << late.mean_burst_fraction << '\n';
+  EXPECT_GE(late.mean_retention, before.mean_retention + 0.25);
+  EXPECT_LE(start.mean_burst_fraction, 0.10);
+  EXPECT_LE(late.mean_burst_fraction, 0.10);
+}
+
 TEST(TextHTMIntegration, AlwaysOnTemporalPoolingDoesNotRaiseLayer1BurstingVsNoTP) {
   const std::string config_path =
       test_data_dir() + "/../../configs/word_rows_2layer_text.yaml";
@@ -665,7 +705,7 @@ struct ContextProbe {
   }
 };
 
-enum class SentenceCheck { Report, LayerZero, BothLayers };
+enum class SentenceCheck { Report, LayerZero, BothLayers, ExtendedPooling };
 
 void run_sentence_trials(const std::string& filename, const std::vector<Trial>& trials,
                          SentenceCheck check = SentenceCheck::Report) {
@@ -722,10 +762,24 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
     chat_htm::TokenDecoder pooled;
     std::vector<int> early_endings(n);
     int early_sequences = 0;
+    int recalled_sequences = 0;
+    int carried_endings = 0;
+    int empty_pools = 0;
+    double burst_sum = 0.0;
     for (int j = (train - 1) * n; j < (train + 5) * n; ++j) {
       const int expected = stream[j];
       const auto step = [&]() {
         rt.step(1);
+        if (j >= train * n) {
+          const auto& layer = rt.region().layer(1);
+          const auto& winners = layer.active_column_indices();
+          const auto& times = layer.burst_columns_time();
+          ASSERT_FALSE(winners.empty());
+          const auto bursts = std::count_if(winners.begin(), winners.end(), [&](int col) {
+            return times[2 * col] == layer.timestep() || times[2 * col + 1] == layer.timestep();
+          });
+          burst_sum += static_cast<double>(bursts) / winners.size();
+        }
         if (n == 3 && j >= train * n) {
           probes[rt.last_word()].record(rt.region().layer(0));
         }
@@ -742,9 +796,8 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
       std::map<int, int> suffix;
       for (int pos = 0; pos < length - 3; ++pos) {
         step();
-        if (j < train * n) {
-          for (int col : top.active_column_indices()) ++suffix[col];
-        } else {
+        for (int col : top.active_column_indices()) ++suffix[col];
+        if (j >= train * n) {
           context[pos].record(rt.region().layer(0), expected);
           if (pos == length - 5) {
             const auto snap = top.snapshot();
@@ -752,6 +805,10 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
               return snap.column_cell_masks[col].predictive != 0;
             });
             early_endings[expected] += choice == final_words[expected];
+            const auto carried = endings[1].predict([&](int col) {
+              return snap.column_cell_masks[col].active != 0;
+            });
+            carried_endings += carried == final_words[expected];
           }
         }
       }
@@ -770,26 +827,44 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
         }
       }
       step();
+      // Compare the forecast with what we can recognise after the words arrive.
+      for (int col : top.active_column_indices()) ++suffix[col];
       if (j < train * n) {
-        // Exclude the animal itself. A pooled column wins at two or more
-        // positions in the words that follow it.
-        for (int col : top.active_column_indices()) ++suffix[col];
         std::vector<int> repeated;
         for (const auto& [col, count] : suffix) {
           if (count >= 2) repeated.push_back(col);
         }
+        empty_pools += repeated.empty();
         pooled.observe(lines[expected], repeated);
         for (int l = 0; l < 2; ++l) {
           const auto& cols = rt.region().layer(l).active_column_indices();
           ASSERT_FALSE(cols.empty());
           endings[l].observe(rt.last_word(), cols);
         }
+      } else {
+        const auto observed = pooled.predict([&](int col) {
+          const auto it = suffix.find(col);
+          return it != suffix.end() && it->second >= 2;
+        });
+        recalled_sequences += observed == lines[expected];
       }
     }
+    const int early_hits = std::accumulate(early_endings.begin(), early_endings.end(), 0);
+    const double mean_bursts = burst_sum / (n * 5 * length);
     std::cout << filename << " TP=" << pooling << " order_seed=" << order_seed
               << " L1 pooled suffix after animal=" << early_sequences << "/" << n * 5
-              << " ending two steps ahead=" << std::accumulate(early_endings.begin(), early_endings.end(), 0)
-              << "/" << n * 5 << '\n';
+              << " observed suffix=" << recalled_sequences << "/" << n * 5
+              << " empty training pools=" << empty_pools << "/" << n
+              << " ending two steps ahead=" << early_hits << "/" << n * 5
+              << " carried winners=" << carried_endings << "/" << n * 5
+              << " mean burst fraction=" << mean_bursts << '\n';
+    if (check == SentenceCheck::ExtendedPooling) {
+      EXPECT_EQ(empty_pools, 0);
+      EXPECT_GE(recalled_sequences, 4 * n);
+      EXPECT_GE(early_hits, 4 * n);
+      EXPECT_GT(early_hits, carried_endings);
+      EXPECT_LE(mean_bursts, 0.10);
+    }
     std::cout << "L0 animal learning patterns=" << animal_cells.learning.size()
               << " shared=" << ContextProbe::shared(animal_cells.learning) << '\n';
     for (int i = 0; i < length - 3; ++i) {
@@ -884,6 +959,15 @@ TEST(TextHTMIntegration, LayerZeroKeepsAnimalContextsSeparate) {
   // 2. Compare active and learning cells at both shared words.
   // Pass: no shared patterns across animals and at least 4/5 per ending.
   run_sentence_trials("sentence_capacity.txt", {{3, 20, 123}}, SentenceCheck::LayerZero);
+}
+
+TEST(TextHTMIntegration, ExtendedPoolingKeepsTwoStepPredictions) {
+  // 1. Train on three shuffled sentences for 60 passes without resets.
+  // 2. Rank the endings after "likes" over five more passes.
+  // Pass: all pools form. Recall and two-step scores are >=12/15.
+  // Layer 1 beats carried winners and bursts <=10%.
+  // Layer 0 keeps the contexts separate and scores >=4/5 for each ending.
+  run_sentence_trials("sentence_capacity.txt", {{3, 60, 123}}, SentenceCheck::ExtendedPooling);
 }
 
 TEST(TextHTMIntegration, RemembersAnimalAcrossTwoSharedWords) {
