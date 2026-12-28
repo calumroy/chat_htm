@@ -1,6 +1,12 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
+#include <iostream>
+#include <map>
+#include <numeric>
+#include <random>
+#include <set>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -518,3 +524,378 @@ TEST(TextHTMIntegration, StrongTemporalPoolingDoesNotRaiseLayer1BurstingVsNoTP) 
       << "Strong temporal pooling reduced Layer 1 learning coverage too much. off="
       << off_metrics.mean_learning_fraction << " on=" << on_metrics.mean_learning_fraction;
 }
+
+namespace {
+
+TEST(TokenDecoder, RequiresUniquePositiveCoverage) {
+  chat_htm::TokenDecoder decoder;
+  decoder.observe("milk", {1, 2});
+  decoder.observe("soup", {2, 3, 4, 5});
+  EXPECT_FALSE(decoder.predict([](int) { return false; }));
+  EXPECT_FALSE(decoder.predict([](int) { return true; }));
+  EXPECT_EQ(decoder.predict([](int col) { return col == 2; }), "milk");
+  decoder.observe("milk", {6});
+  EXPECT_EQ(decoder.predict([](int col) { return col == 2; }), "soup");
+}
+
+TEST(TextHTMIntegration, LineBreaksDoNotChangeLearningOrScoring) {
+  // 1. Replay the same words with spaces and line breaks.
+  // 2. Compare both streams across six passes.
+  // Pass: cell states and scores match. Only the first word is unscored.
+  auto cfg = make_test_config(5, 108);
+  cfg.layers[0].random_seed = 123;
+  auto words = [](const std::string& text) {
+    return std::make_unique<WordChunker>(WordChunker::from_string(text));
+  };
+  TextRuntime flat(cfg, words("cat runs dog sits"), WordRowEncoder({}));
+  TextRuntime lines(cfg, words("cat runs.\r\n\n dog sits"), WordRowEncoder({}));
+  for (int i = 0; i < 24; ++i) {
+    flat.step();
+    lines.step();
+    EXPECT_EQ(lines.last_word(), flat.last_word());
+    EXPECT_EQ(lines.scored_predictions(), i);
+    EXPECT_EQ(flat.scored_predictions(), i);
+    EXPECT_EQ(lines.prediction_accuracy(), flat.prediction_accuracy());
+    const auto a = flat.snapshot();
+    const auto b = lines.snapshot();
+    ASSERT_EQ(a.timestep, i + 1);
+    ASSERT_EQ(b.timestep, a.timestep);
+    ASSERT_EQ(a.column_cell_masks.size(), b.column_cell_masks.size());
+    for (size_t c = 0; c < a.column_cell_masks.size(); ++c) {
+      EXPECT_EQ(a.column_cell_masks[c].active, b.column_cell_masks[c].active);
+      EXPECT_EQ(a.column_cell_masks[c].learning, b.column_cell_masks[c].learning);
+      EXPECT_EQ(a.column_cell_masks[c].predictive, b.column_cell_masks[c].predictive);
+    }
+  }
+}
+
+TEST(TextHTMIntegration, ScoresNextWordBeforeLearningIt) {
+  auto cfg = make_test_config(5, 108);
+  cfg.layers[0].random_seed = 123;
+  cfg.layers[0].activation_threshold = 1;
+  auto words = std::make_unique<WordChunker>(WordChunker::from_string("cat dog"));
+  TextRuntime rt(cfg, std::move(words), WordRowEncoder({}));
+  rt.step();
+  EXPECT_EQ(rt.scored_predictions(), 0);
+  auto cat = rt.region().layer(0).active_column_indices();
+  rt.step();
+  EXPECT_EQ(rt.scored_predictions(), 1);
+  EXPECT_EQ(rt.prediction_accuracy(), 0);
+  auto dog = rt.region().layer(0).active_column_indices();
+  int correct = 0;
+  for (int i = 0; i < 40; ++i) {
+    const auto before = rt.snapshot();
+    const auto hits = [&](const std::vector<int>& cols) {
+      return std::count_if(cols.begin(), cols.end(), [&](int col) {
+        return before.column_cell_masks[col].predictive != 0;
+      });
+    };
+    ASSERT_FALSE(cat.empty());
+    ASSERT_FALSE(dog.empty());
+    const auto cat_score = hits(cat) * dog.size();
+    const auto dog_score = hits(dog) * cat.size();
+    rt.step();
+    const bool is_cat = rt.last_word() == "cat";
+    correct += is_cat ? cat_score > dog_score : dog_score > cat_score;
+    (is_cat ? cat : dog) = rt.region().layer(0).active_column_indices();
+    EXPECT_EQ(rt.scored_predictions(), i + 2);
+    EXPECT_DOUBLE_EQ(rt.prediction_accuracy(), static_cast<double>(correct) / (i + 2));
+  }
+  EXPECT_GT(correct, 0);
+}
+
+struct Trial {
+  int sentences;
+  int passes;
+  unsigned seed;
+  bool pooling = true;
+  unsigned order_seed = 42;
+};
+
+struct WordProbe {
+  std::set<std::vector<int>> patterns;
+  int samples = 0;
+  int winners = 0;
+  int predicted = 0;
+  int bursts = 0;
+
+  void record(const htm_flow::HTMLayer& layer) {
+    auto cols = layer.active_column_indices();
+    std::sort(cols.begin(), cols.end());
+    patterns.insert(cols);
+    ++samples;
+    const auto& times = layer.predict_cells_time();
+    const auto& burst = layer.burst_columns_time();
+    const int t = layer.timestep();
+    const int cells = layer.config().cells_per_column;
+    for (int col : cols) {
+      ++winners;
+      const auto first = times.begin() + 2 * col * cells;
+      predicted += std::find(first, first + 2 * cells, t - 1) != first + 2 * cells;
+      bursts += burst[2 * col] == t || burst[2 * col + 1] == t;
+    }
+  }
+};
+
+struct ContextProbe {
+  std::map<std::vector<std::uint64_t>, std::set<int>> animals;
+  std::map<std::vector<std::uint64_t>, std::set<int>> learning;
+  int multi = 0;
+  int bursts = 0;
+
+  void record(const htm_flow::HTMLayer& layer, int animal) {
+    const auto snap = layer.snapshot();
+    std::vector<std::uint64_t> active, selected;
+    const auto& times = layer.burst_columns_time();
+    for (int col = 0; col < layer.num_columns(); ++col) {
+      const auto mask = snap.column_cell_masks[col].active;
+      active.push_back(mask);
+      selected.push_back(snap.column_cell_masks[col].learning);
+      if (times[2 * col] == snap.timestep || times[2 * col + 1] == snap.timestep) ++bursts;
+      else if (mask && (mask & (mask - 1))) ++multi;
+    }
+    animals[active].insert(animal);
+    learning[selected].insert(animal);
+  }
+
+  static int shared(const std::map<std::vector<std::uint64_t>, std::set<int>>& patterns) {
+    return std::count_if(patterns.begin(), patterns.end(), [](const auto& state) {
+      return state.second.size() > 1;
+    });
+  }
+};
+
+enum class SentenceCheck { Report, LayerZero, BothLayers };
+
+void run_sentence_trials(const std::string& filename, const std::vector<Trial>& trials,
+                         SentenceCheck check = SentenceCheck::Report) {
+  const auto path = test_data_dir() + "/../../configs/word_rows_2layer_text.yaml";
+  auto cfg = htm_flow::load_region_config(path);
+  ASSERT_EQ(cfg.layers.size(), 2u);
+  const WordRowEncoder encoder(parse_word_row_encoder_params(
+      path, cfg.layers[0].num_input_rows, cfg.layers[0].num_input_cols));
+  std::ifstream file(test_data_dir() + "/" + filename);
+  ASSERT_TRUE(file) << filename;
+  std::vector<std::string> lines;
+  std::vector<std::string> final_words;
+  int length = 0;
+  for (std::string line; std::getline(file, line); ) {
+    const auto words = WordChunker::from_string(line).words();
+    ASSERT_GE(words.size(), 5u);
+    if (lines.empty()) length = static_cast<int>(words.size());
+    ASSERT_EQ(words.size(), static_cast<size_t>(length));
+    lines.push_back(line);
+    final_words.push_back(words.back());
+  }
+  ASSERT_EQ(std::set<std::string>(final_words.begin(), final_words.end()).size(), lines.size());
+  for (const auto& [n, train, seed, pooling, order_seed] : trials) {
+    ASSERT_GE(static_cast<int>(lines.size()), n);
+    cfg.layers[0].random_seed = seed;
+    cfg.layers[1].random_seed = seed + 1;
+    cfg.layers[1].temp_enabled = pooling;
+    std::mt19937 rng(order_seed);
+    std::vector<int> order(n), stream;
+    std::iota(order.begin(), order.end(), 0);
+    std::string text;
+    for (int pass = 0; pass < train + 5; ++pass) {
+      // Use the same evaluation order for both training lengths.
+      if (pass == train) {
+        rng.seed(43);
+        std::iota(order.begin(), order.end(), 0);
+      }
+      std::shuffle(order.begin(), order.end(), rng);
+      for (int i : order) {
+        stream.push_back(i);
+        text += lines[i] + ' ';
+      }
+    }
+    TextRuntime rt(cfg, std::make_unique<WordChunker>(WordChunker::from_string(text)),
+                   encoder, "sentence_capacity");
+    rt.step((train - 1) * n * length);
+    chat_htm::TokenDecoder endings[2];
+    int ties[2] = {};
+    int no_match[2] = {};
+    std::vector<std::vector<int>> correct(2, std::vector<int>(n));
+    std::map<std::string, WordProbe> probes;
+    std::vector<ContextProbe> context(length - 3);
+    ContextProbe animal_cells;
+    chat_htm::TokenDecoder pooled;
+    std::vector<int> early_endings(n);
+    int early_sequences = 0;
+    for (int j = (train - 1) * n; j < (train + 5) * n; ++j) {
+      const int expected = stream[j];
+      const auto step = [&]() {
+        rt.step(1);
+        if (n == 3 && j >= train * n) {
+          probes[rt.last_word()].record(rt.region().layer(0));
+        }
+      };
+      step();  // small
+      step();  // animal
+      if (j >= train * n) animal_cells.record(rt.region().layer(0), expected);
+      const auto& top = rt.region().layer(1);
+      if (j >= train * n) {
+        const auto snap = top.snapshot();
+        const auto predicted = [&](int col) { return snap.column_cell_masks[col].predictive != 0; };
+        early_sequences += pooled.predict(predicted) == lines[expected];
+      }
+      std::map<int, int> suffix;
+      for (int pos = 0; pos < length - 3; ++pos) {
+        step();
+        if (j < train * n) {
+          for (int col : top.active_column_indices()) ++suffix[col];
+        } else {
+          context[pos].record(rt.region().layer(0), expected);
+          if (pos == length - 5) {
+            const auto snap = top.snapshot();
+            const auto choice = endings[1].predict([&](int col) {
+              return snap.column_cell_masks[col].predictive != 0;
+            });
+            early_endings[expected] += choice == final_words[expected];
+          }
+        }
+      }
+      if (j >= train * n) {
+        for (int l = 0; l < 2; ++l) {
+          const auto snap = rt.region().layer(l).snapshot();
+          bool any = false;
+          const auto choice = endings[l].predict([&](int col) {
+            const bool predicted = snap.column_cell_masks[col].predictive != 0;
+            any |= predicted;
+            return predicted;
+          });
+          if (!any) ++no_match[l];
+          else if (!choice) ++ties[l];
+          else correct[l][expected] += *choice == rt.word_chunker().peek();
+        }
+      }
+      step();
+      if (j < train * n) {
+        // Exclude the animal itself. A pooled column wins at two or more
+        // positions in the words that follow it.
+        for (int col : top.active_column_indices()) ++suffix[col];
+        std::vector<int> repeated;
+        for (const auto& [col, count] : suffix) {
+          if (count >= 2) repeated.push_back(col);
+        }
+        pooled.observe(lines[expected], repeated);
+        for (int l = 0; l < 2; ++l) {
+          const auto& cols = rt.region().layer(l).active_column_indices();
+          ASSERT_FALSE(cols.empty());
+          endings[l].observe(rt.last_word(), cols);
+        }
+      }
+    }
+    std::cout << filename << " TP=" << pooling << " order_seed=" << order_seed
+              << " L1 pooled suffix after animal=" << early_sequences << "/" << n * 5
+              << " ending two steps ahead=" << std::accumulate(early_endings.begin(), early_endings.end(), 0)
+              << "/" << n * 5 << '\n';
+    std::cout << "L0 animal learning patterns=" << animal_cells.learning.size()
+              << " shared=" << ContextProbe::shared(animal_cells.learning) << '\n';
+    for (int i = 0; i < length - 3; ++i) {
+      const auto& pos = context[i];
+      std::cout << "L0 word=" << i + 3 << " learning patterns=" << pos.learning.size()
+                << " shared=" << ContextProbe::shared(pos.learning)
+                << " shared active patterns=" << ContextProbe::shared(pos.animals) << " bursts=" << pos.bursts
+                << " multi-cell winners=" << pos.multi << '\n';
+      if (check != SentenceCheck::Report) {
+        EXPECT_EQ(ContextProbe::shared(pos.animals), 0);
+        EXPECT_EQ(ContextProbe::shared(pos.learning), 0);
+        if (check == SentenceCheck::BothLayers) EXPECT_EQ(pos.bursts, 0);
+      }
+    }
+    if (check != SentenceCheck::Report) {
+      for (int i = 0; i < n; ++i) {
+        SCOPED_TRACE(final_words[i]);
+        EXPECT_GE(correct[0][i], 4);
+        if (check == SentenceCheck::BothLayers) {
+          EXPECT_GE(correct[1][i], 4);
+          EXPECT_GE(early_endings[i], 4);
+        }
+      }
+    }
+    if (!probes.empty()) std::cout << filename << " Layer 0, passes=" << train << '\n';
+    for (const auto& [word, probe] : probes) {
+      std::cout << word << " patterns=" << probe.patterns.size() << "/" << probe.samples
+                << " predicted=" << probe.predicted << "/" << probe.winners
+                << " bursts=" << probe.bursts << " example winners:";
+      for (int col : *probe.patterns.begin()) std::cout << ' ' << col;
+      std::cout << '\n';
+    }
+    for (int l = 0; l < 2; ++l) {
+      std::cout << "sentences=" << n << " passes=" << train << " seed=" << seed
+                << " layer=" << l << " correct out of 5:";
+      for (int hits : correct[l]) std::cout << ' ' << hits;
+      std::cout << " ties=" << ties[l] << " no_match=" << no_match[l];
+      std::cout << (*std::min_element(correct[l].begin(), correct[l].end()) >= 4
+                        ? " learned" : " missed") << std::endl;
+    }
+  }
+}
+
+TEST(TextHTMIntegration, DISABLED_ShortSentenceCapacity) {
+  /*
+  Can the network use the animal to predict the word after "likes warm"?
+
+  Steps:
+  1. Train a fresh network on each set. Shuffle the sentences every pass.
+  2. Record each ending's winning columns on the last training pass.
+  3. Score predictions before showing each ending on five more passes.
+
+  Pass for each layer: predict every ending correctly at least four times.
+  Report misses without stopping the experiment.
+  */
+  run_sentence_trials("sentence_capacity.txt",
+                      {{2, 20, 123}, {3, 20, 123}, {4, 20, 123}, {6, 20, 123},
+                       {8, 20, 123}, {2, 60, 123}, {3, 60, 123},
+                       {2, 20, 456, true, 91}, {3, 20, 456, true, 91}});
+}
+
+TEST(TextHTMIntegration, DISABLED_ShortSentenceCapacityControl) {
+  /*
+  Can the network predict the ending from the word immediately before it?
+
+  Steps:
+  1. Give each ending a different cue: cold milk, warm soup, raw meat, dry corn.
+  2. Repeat the same training and scoring for two, three and four sentences.
+
+  Pass for each layer: predict every ending correctly at least four times out of five.
+  */
+  run_sentence_trials("sentence_capacity_control.txt", {{2, 20, 123}, {3, 20, 123}, {4, 20, 123}});
+}
+
+TEST(TextHTMIntegration, DISABLED_ThreeSentenceDiagnosis) {
+  run_sentence_trials("sentence_capacity.txt", {{3, 20, 123, false}, {3, 20, 123},
+                                               {3, 60, 123}, {3, 20, 456, true, 91}});
+  run_sentence_trials("sentence_capacity_control.txt", {{3, 20, 123}});
+}
+
+TEST(TextHTMIntegration, DISABLED_LongerSentenceDiagnosis) {
+  // 1. Separate the animal and ending with five shared words.
+  // 2. Test four endings that depend on both the animal and the verb.
+  // Pass per layer: at least four correct predictions per ending in five trials.
+  run_sentence_trials("sentence_capacity_long.txt", {{3, 20, 123}, {3, 20, 123, true, 91}});
+  run_sentence_trials("sentence_capacity_pairs.txt", {{4, 20, 123}, {4, 20, 123, true, 91}});
+  run_sentence_trials("sentence_capacity.txt", {{4, 20, 123}});
+}
+
+TEST(TextHTMIntegration, LayerZeroKeepsAnimalContextsSeparate) {
+  // 1. Train on three shuffled sentences without marking sentence boundaries.
+  // 2. Compare active and learning cells at both shared words.
+  // Pass: no shared patterns across animals and at least 4/5 per ending.
+  run_sentence_trials("sentence_capacity.txt", {{3, 20, 123}}, SentenceCheck::LayerZero);
+}
+
+TEST(TextHTMIntegration, RemembersAnimalAcrossTwoSharedWords) {
+  /*
+  1. Shuffle three sentences and train for 20 passes.
+  2. Compare Layer 0 active cells at "likes" and "warm" over five passes.
+
+  Pass: no bursts or identical patterns across animals at either word.
+  Both layers identify each ending at least four times out of five after
+  "warm". Layer 1 must also do this one word earlier, after "likes".
+  */
+  run_sentence_trials("sentence_capacity.txt", {{3, 20, 123}}, SentenceCheck::BothLayers);
+}
+
+}  // namespace

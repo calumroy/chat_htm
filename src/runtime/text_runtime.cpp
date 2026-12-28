@@ -59,25 +59,18 @@ void TextRuntime::step(int n) {
     apply_due_runtime_patches();
     apply_due_input_swap();
 
-    if (total_predictions_ > 0 || region_->timestep() > 0) {
-      const auto& layer0 = region_->layer(0);
-      auto snap = layer0.snapshot();
-      if (!snap.column_cell_masks.empty()) {
-        int predicted_and_active = 0;
-        int total_active = 0;
-        for (int idx : snap.active_column_indices) {
-          if (idx >= 0 && idx < static_cast<int>(snap.column_cell_masks.size())) {
-            ++total_active;
-            if (snap.column_cell_masks[static_cast<std::size_t>(idx)].predictive != 0) {
-              ++predicted_and_active;
-            }
-          }
-        }
-        if (total_active > 0 && predicted_and_active > total_active / 2) {
-          ++correct_predictions_;
-        }
-        ++total_predictions_;
-      }
+    const auto& layer = region_->layer(0);
+    const int previous = layer.timestep();
+    const bool score = previous > 0;
+    std::optional<std::string> prediction;
+    if (score) {
+      const auto& times = layer.predict_cells_time();
+      const int stamps_per_column = 2 * layer.config().cells_per_column;
+      prediction = decoder_.predict([&](int col) {
+        const auto first = times.begin() + col * stamps_per_column;
+        const auto end = first + stamps_per_column;
+        return std::find(first, end, previous) != end;
+      });
     }
 
     std::vector<int> sdr;
@@ -91,8 +84,14 @@ void TextRuntime::step(int n) {
       last_word_ = word_chunker_->next();
       sdr = word_encoder_.encode(last_word_);
     }
+    const auto token = input_mode_ == InputMode::Character ? std::string(1, last_char_) : last_word_;
     region_->set_input(sdr);
     region_->step(1);
+    if (score) {
+      ++total_predictions_;
+      correct_predictions_ += prediction == token;
+    }
+    decoder_.observe(token, layer.active_column_indices());
 
     // Log text context after each step if enabled.
     if (log_text_) {

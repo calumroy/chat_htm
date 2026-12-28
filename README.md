@@ -4,7 +4,7 @@ Teach an HTM (Hierarchical Temporal Memory) network to learn and predict pattern
 
 ## Overview
 
-This project uses [htm_flow](https://github.com/calumroy/htm_flow) as a library to build HTM-based models that learn temporal patterns in text. Characters are encoded into Sparse Distributed Representations (SDRs) and fed to a configurable multi-layer HTM network, which learns to predict the next character in a sequence.
+This project uses [htm_flow](https://github.com/calumroy/htm_flow) to learn patterns in text. Each step encodes one character or word as a Sparse Distributed Representation (SDR) and sends it to the network.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a detailed explanation of how everything works.
 
@@ -36,7 +36,7 @@ All examples assume you are in the project root (not `build/`).
 # Feed a text file to the HTM network
 ./build/chat_htm --input tests/test_data/hello_world.txt --config configs/small_text.yaml
 
-# With logging to see progress and prediction accuracy
+# With logging to see progress
 ./build/chat_htm --input tests/test_data/hello_world.txt --config configs/default_text.yaml --epochs 10 --log
 
 # Simple repeating pattern (good for seeing the HTM learn quickly)
@@ -62,13 +62,13 @@ All examples assume you are in the project root (not `build/`).
 |------|-------------|
 | `--input FILE` | Path to a text file (required) |
 | `--config FILE` | Path to a YAML config file (required) |
-| `--steps N` | Number of character steps (default: entire file) |
+| `--steps N` | Number of characters or words to process (default: entire file) |
 | `--epochs N` | Number of passes through the file (default: 1) |
 | `--swap-input FILE` | Swap to another input file during the run |
 | `--swap-at N` | Timestep for `--swap-input` (default: 1000) |
 | `--gui` | Launch the htm_gui visual debugger |
 | `--theme MODE` | GUI theme: `light` or `dark` (overrides YAML `gui.theme`) |
-| `--log` | Print per-step progress and accuracy |
+| `--log` | Print progress and cumulative next-word or next-character accuracy |
 | `--list-configs` | List YAML configs in `configs/` |
 
 ## Configuration
@@ -78,6 +78,7 @@ YAML config files in `configs/` control both the text encoding and HTM network p
 - **`configs/small_text.yaml`** -- Single-layer, 100-bit SDR. Fast for testing.
 - **`configs/default_text.yaml`** -- Two-layer, 400-bit SDR. Better capacity.
 - **`configs/word_rows_text.yaml`** -- Single-layer word mode. One word per HTM step and one input row per letter position with non-overlapping per-letter bit blocks.
+- **`configs/word_rows_2layer_text.yaml`** -- Two layers. Words form a continuous stream across line breaks.
 
 You can create your own configs to experiment with different network sizes, numbers of layers, learning rates, and temporal pooling settings. See the existing configs and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details on all parameters.
 
@@ -86,6 +87,8 @@ You can create your own configs to experiment with different network sizes, numb
 ```bash
 cd build && ctest --output-on-failure
 ```
+
+[Sentence capacity experiments and prediction accuracy](docs/SENTENCE_CAPACITY.md)
 
 ## GUI Debugger
 

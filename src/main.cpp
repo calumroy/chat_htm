@@ -471,8 +471,10 @@ int main(int argc, char* argv[]) {
   }
 
   std::cout << "\nDone. " << total_steps << " steps processed.\n";
-  std::cout << "Final prediction accuracy: "
-            << (runtime->prediction_accuracy() * 100.0) << "%\n";
+  std::cout << (runtime->input_mode() == chat_htm::TextRuntime::InputMode::WordRows
+                    ? "Next-word accuracy: " : "Next-character accuracy: ")
+            << (runtime->prediction_accuracy() * 100.0) << "% (scored: "
+            << runtime->scored_predictions() << ")\n";
   if (first_override_timestep >= 0) {
     pre_override_metrics.print(std::cout, "Pre-override metrics", measured_layer);
     post_override_metrics.print(std::cout, "Post-override metrics", measured_layer);

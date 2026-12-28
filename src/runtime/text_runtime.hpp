@@ -12,6 +12,7 @@
 
 #include "encoders/scalar_encoder.hpp"
 #include "encoders/word_row_encoder.hpp"
+#include "runtime/token_decoder.hpp"
 #include "text/text_chunker.hpp"
 #include "text/word_chunker.hpp"
 
@@ -93,9 +94,10 @@ public:
   /// Schedule runtime config patches to apply before matching timesteps.
   void set_runtime_schedule(std::vector<htm_flow::RuntimeParameterScheduleEntry> schedule);
 
-  /// Cumulative prediction accuracy (fraction of steps where the HTM
-  /// predicted the correct next column activation pattern).
+  /// Fraction of next words or characters correctly decoded from Layer 0.
+  /// The first input has no previous prediction. Ties and no match are misses.
   double prediction_accuracy() const;
+  int scored_predictions() const { return total_predictions_; }
 
 private:
   struct TextInputOption {
@@ -139,6 +141,7 @@ private:
 
   char last_char_{'\0'};
   std::string last_word_;
+  TokenDecoder decoder_;
   int correct_predictions_{0};
   int total_predictions_{0};
 };

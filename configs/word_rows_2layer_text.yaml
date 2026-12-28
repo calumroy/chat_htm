@@ -1,7 +1,4 @@
 # Two-Layer Word-Row Text HTM Configuration
-# Layer 0: word-row sensory layer (same as word_rows_text.yaml).
-# Layer 1: abstraction layer with global receptive fields and aggressive
-#           temporal pooling to build stable word-sequence representations.
 
 text:
   mode: word_rows
@@ -39,15 +36,18 @@ layers:
       permanence_dec: 0.04
       active_col_permanence_dec: 0.04
     sequence_memory:
+      use_learning_context: true
+      unique_sequence_targets: true
       cells_per_column: 3
       max_segments_per_cell: 3
       max_synapses_per_segment: 12
       min_num_syn_threshold: 2
       new_syn_permanence: 0.3
       connect_permanence: 0.2
-      activation_threshold: 7
+      # Three-letter words supply three distinct targets. The test is strictly >.
+      activation_threshold: 2
       permanence_inc: 0.08
-      permanence_dec: 0.04
+      permanence_dec: 0.005
     temporal_pooling:
       enabled: false
 
@@ -79,19 +79,21 @@ layers:
       permanence_dec: 0.01
       active_col_permanence_dec: 0.01
     sequence_memory:
+      use_learning_context: true
+      unique_sequence_targets: true
       cells_per_column: 4
       max_segments_per_cell: 6
       max_synapses_per_segment: 20
-      min_num_syn_threshold: 3
-      new_syn_permanence: 0.1
+      min_num_syn_threshold: 8
+      new_syn_permanence: 0.3
       connect_permanence: 0.2
-      activation_threshold: 6
+      activation_threshold: 8
       permanence_inc: 0.06
       permanence_dec: 0.04
     temporal_pooling:
       enabled: true
       spatial_permanence_inc: 0.12
       active_predict_proximal_scale: 0.25
-      prev_predict_proximal_scale: 0.5
+      prev_predict_proximal_scale: 0.1
       sequence_permanence_inc: 0.21
       sequence_permanence_dec: 0.002
