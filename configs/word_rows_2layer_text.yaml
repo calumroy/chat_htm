@@ -39,8 +39,9 @@ layers:
       use_learning_context: true
       unique_sequence_targets: true
       cells_per_column: 3
-      max_segments_per_cell: 3
-      max_synapses_per_segment: 12
+      # Keep 36 synapses per cell. Four shorter segments can learn four contexts.
+      max_segments_per_cell: 4
+      max_synapses_per_segment: 9
       min_num_syn_threshold: 2
       new_syn_permanence: 0.3
       connect_permanence: 0.2

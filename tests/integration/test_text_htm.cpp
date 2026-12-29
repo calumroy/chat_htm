@@ -5,6 +5,7 @@
 #include <iostream>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <set>
 #include <filesystem>
@@ -16,6 +17,7 @@
 #include <htm_flow/config.hpp>
 #include <htm_flow/config_loader.hpp>
 
+#include "../../htm_flow/tools/diagnostics/pool_forecaster.hpp"
 #include "encoders/scalar_encoder.hpp"
 #include "encoders/word_row_encoder.hpp"
 #include "runtime/text_runtime.hpp"
@@ -705,10 +707,241 @@ struct ContextProbe {
   }
 };
 
-enum class SentenceCheck { Report, LayerZero, BothLayers, ExtendedPooling };
+// Unlike single-word patterns, one pool can be a strict subset of another.
+// Count extra columns as well as missing ones. Both sets must be sorted.
+double pool_similarity(const std::vector<int>& predicted, const std::vector<int>& observed) {
+  if (predicted.empty() || observed.empty()) return 0.0;
+  const auto hits = std::count_if(predicted.begin(), predicted.end(), [&](int col) {
+    return std::binary_search(observed.begin(), observed.end(), col);
+  });
+  return 2.0 * hits / (predicted.size() + observed.size());
+}
+
+int closest_pool(const std::vector<std::vector<int>>& references, const std::vector<int>& columns) {
+  int choice = -1;
+  double best = 0;
+  for (int i = 0; i < static_cast<int>(references.size()); ++i) {
+    const double score = pool_similarity(columns, references[i]);
+    if (score > best) {
+      best = score;
+      choice = i;
+    } else if (score == best) {
+      choice = -1;
+    }
+  }
+  return choice;
+}
+
+// Prediction runs before sequence learning and pooling change the synapses.
+// Save the connections before the last word of the first phrase arrives.
+struct ConnectedSegment {
+  int column;
+  bool pooling;
+  std::vector<int> targets;
+};
+
+std::vector<ConnectedSegment> connected_segments(const htm_flow::HTMLayer& layer) {
+  const auto& cfg = layer.config();
+  std::vector<ConnectedSegment> segments;
+  for (int col = 0; col < layer.num_columns(); ++col) {
+    for (int cell = 0; cell < cfg.cells_per_column; ++cell) {
+      for (int seg = 0; seg < cfg.max_segments_per_cell; ++seg) {
+        const auto query = layer.query_distal(col % cfg.num_column_cols, col / cfg.num_column_cols,
+                                              cell, seg);
+        const int slot = (col * cfg.cells_per_column + cell) * cfg.max_segments_per_cell + seg;
+        // Sequence memory may have reclaimed a segment the pooler once used.
+        const bool pooling = query.last_temporal_pooling_update >= 0 &&
+                             layer.sequence_segments_time()[slot] < 0;
+        ConnectedSegment segment{col, pooling, {}};
+        for (const auto& syn : query.synapses) {
+          if (!syn.connected) continue;
+          const int target = syn.dst_column_y * cfg.num_column_cols + syn.dst_column_x;
+          segment.targets.push_back(target * cfg.cells_per_column + syn.dst_cell);
+        }
+        if (!segment.targets.empty()) segments.push_back(std::move(segment));
+      }
+    }
+  }
+  return segments;
+}
+
+// Recheck the same distal segments with some of the learning cells omitted.
+// This does not step the layer, change its synapses or learn a second predictor.
+std::vector<int> predicted_columns(const std::vector<ConnectedSegment>& segments,
+                                   const std::vector<bool>& context, int threshold) {
+  std::vector<int> result;
+  for (const auto& segment : segments) {
+    if (!result.empty() && result.back() == segment.column) continue;
+    const auto support = std::count_if(segment.targets.begin(), segment.targets.end(),
+                                       [&](int cell) { return context[cell]; });
+    if (support > threshold) result.push_back(segment.column);
+  }
+  return result;
+}
+
+std::vector<int> repeated_columns(const std::vector<int>& counts) {
+  std::vector<int> columns;
+  for (int col = 0; col < static_cast<int>(counts.size()); ++col) {
+    if (counts[col] >= 2) columns.push_back(col);
+  }
+  return columns;
+}
+
+void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::vector<int>& stream,
+                              int length, int split) {
+  const auto& top = rt.region().layer(1);
+  const auto& cfg = top.config();
+  ASSERT_TRUE(cfg.use_learning_context);
+  ASSERT_TRUE(cfg.unique_sequence_targets);
+  const int n = trial.sentences;
+  const int training_lines = trial.passes * n;
+  rt.step((training_lines - n) * length);
+  std::vector<std::vector<int>> first(n), second(n);
+  std::vector<int> correct(n);
+  int recognised_first = 0, recognised_second = 0, empty_start = 0;
+  int copied = 0, repeated_only = 0, new_only = 0, both_correct = 0;
+  int enough = 0, any_repeated_prediction = 0, target_hits = 0, targets = 0, at_first_word = 0;
+  int pooling_hits = 0, sequence_hits = 0, both_hits = 0, no_pooling_segment = 0;
+  int pooling_predictions = 0, sequence_predictions = 0, near_threshold = 0;
+  double burst_sum = 0;
+  for (int j = training_lines - n; j < static_cast<int>(stream.size()); ++j) {
+    const bool scoring = j >= training_lines;
+    const int id = stream[j];
+    const auto advance = [&]() {
+      rt.step(1);
+      if (!scoring) return;
+      const auto& winners = top.active_column_indices();
+      const auto& times = top.burst_columns_time();
+      ASSERT_FALSE(winners.empty());
+      const auto bursts = std::count_if(winners.begin(), winners.end(), [&](int col) {
+        return times[2 * col] == top.timestep() || times[2 * col + 1] == top.timestep();
+      });
+      burst_sum += static_cast<double>(bursts) / winners.size();
+    };
+    std::vector<int> wins(top.num_columns());
+    std::vector<std::uint64_t> seen(top.num_columns());
+    for (int word = 1; word < split; ++word) {
+      advance();
+      for (int col : top.active_column_indices()) ++wins[col];
+      if (!scoring) continue;
+      if (word == 3) empty_start += repeated_columns(wins).empty();
+      const auto snap = top.snapshot();
+      for (int col : top.active_column_indices()) seen[col] |= snap.column_cell_masks[col].learning;
+    }
+    std::vector<ConnectedSegment> segments;
+    if (scoring) segments = connected_segments(top);
+    advance();
+    for (int col : top.active_column_indices()) ++wins[col];
+    std::vector<int> prediction;
+    std::vector<int> pooling_support(top.num_columns(), -1), sequence_support(top.num_columns(), -1);
+    if (scoring) {
+      const auto snap = top.snapshot();
+      std::vector<bool> all(top.num_columns() * cfg.cells_per_column);
+      std::vector<bool> repeated(all.size()), fresh(all.size());
+      for (int col = 0; col < top.num_columns(); ++col) {
+        const auto& mask = snap.column_cell_masks[col];
+        if (mask.predictive) prediction.push_back(col);
+        for (int cell = 0; cell < cfg.cells_per_column; ++cell) {
+          const auto bit = std::uint64_t{1} << cell;
+          if (!(mask.learning & bit)) continue;
+          const int index = col * cfg.cells_per_column + cell;
+          all[index] = true;
+          repeated[index] = (seen[col] & bit) != 0;
+          fresh[index] = !repeated[index];
+        }
+      }
+      const auto predict = [&](const std::vector<bool>& cells) {
+        return predicted_columns(segments, cells, cfg.activation_threshold);
+      };
+      ASSERT_EQ(predict(all), prediction) << "Reconstructed prediction differs from Layer 1";
+      // The threshold applies to one segment, not the sum across a column.
+      for (const auto& segment : segments) {
+        auto& best = (segment.pooling ? pooling_support : sequence_support)[segment.column];
+        const int count = std::count_if(segment.targets.begin(), segment.targets.end(),
+                                        [&](int cell) { return all[cell]; });
+        best = std::max(best, count);
+      }
+      std::vector<int> pooling_cols, sequence_cols;
+      for (int col = 0; col < top.num_columns(); ++col) {
+        if (pooling_support[col] > cfg.activation_threshold) pooling_cols.push_back(col);
+        if (sequence_support[col] > cfg.activation_threshold) sequence_cols.push_back(col);
+      }
+      pooling_predictions += closest_pool(second, pooling_cols) == id;
+      sequence_predictions += closest_pool(second, sequence_cols) == id;
+      const auto from_repeated = predict(repeated);
+      enough += std::count(repeated.begin(), repeated.end(), true) > cfg.activation_threshold;
+      any_repeated_prediction += !from_repeated.empty();
+      recognised_first += closest_pool(first, repeated_columns(wins)) == id;
+      const bool hit = closest_pool(second, prediction) == id;
+      const bool repeated_hit = closest_pool(second, from_repeated) == id;
+      correct[id] += hit;
+      repeated_only += repeated_hit;
+      both_correct += hit && repeated_hit;
+      new_only += closest_pool(second, predict(fresh)) == id;
+      copied += closest_pool(second, top.active_column_indices()) == id;
+    } else {
+      first[id] = repeated_columns(wins);
+    }
+    std::fill(wins.begin(), wins.end(), 0);
+    std::vector<bool> initial(top.num_columns());
+    for (int word = split + 1; word <= length; ++word) {
+      advance();
+      for (int col : top.active_column_indices()) {
+        ++wins[col];
+        if (word == split + 1) initial[col] = true;
+      }
+    }
+    const auto actual = repeated_columns(wins);
+    if (!scoring) {
+      second[id] = actual;
+      continue;
+    }
+    recognised_second += closest_pool(second, actual) == id;
+    for (int col : actual) {
+      at_first_word += initial[col];
+      ++targets;
+      target_hits += std::binary_search(prediction.begin(), prediction.end(), col);
+      const bool pooled = pooling_support[col] > cfg.activation_threshold;
+      const bool sequence = sequence_support[col] > cfg.activation_threshold;
+      pooling_hits += pooled;
+      sequence_hits += sequence;
+      both_hits += pooled && sequence;
+      no_pooling_segment += pooling_support[col] < 0;
+      near_threshold += pooling_support[col] == cfg.activation_threshold;
+    }
+  }
+  const int trials = static_cast<int>(stream.size()) - training_lines;
+  const double mean_bursts = burst_sum / (trials * length);
+  std::cout << "Direct prediction, pooling=" << trial.pooling << " order=" << trial.order_seed
+            << " trials=" << trials << " empty after verb=" << empty_start
+            << " recognised first/second=" << recognised_first << "/" << recognised_second
+            << " predicted=" << std::accumulate(correct.begin(), correct.end(), 0)
+            << " copied=" << copied
+            << " repeated cells above threshold=" << enough
+            << " repeated cells fired a segment=" << any_repeated_prediction
+            << " repeated only=" << repeated_only << " new only=" << new_only
+            << " correct with both full and repeated=" << both_correct
+            << " target columns predicted=" << target_hits << "/" << targets
+            << " by pooling=" << pooling_hits << " by sequence=" << sequence_hits
+            << " by both=" << both_hits << " no connected pooling segment=" << no_pooling_segment
+            << " one short=" << near_threshold << " pooling alone correct=" << pooling_predictions
+            << " sequence alone correct=" << sequence_predictions << " bursts=" << mean_bursts
+            << " active on first word=" << at_first_word << " correct by ending:";
+  for (int hits : correct) std::cout << " " << hits;
+  std::cout << '\n';
+  EXPECT_EQ(recognised_first, trials);
+  EXPECT_EQ(recognised_second, trials);
+  EXPECT_GT(targets, at_first_word);
+  EXPECT_EQ(target_hits, pooling_hits + sequence_hits - both_hits);
+  EXPECT_LE(mean_bursts, 0.10);
+  if (!trial.pooling) EXPECT_EQ(no_pooling_segment, targets);
+}
+
+enum class SentenceCheck { Report, LayerZero, BothLayers, ExtendedPooling, Forecast, BothForecasts,
+                           ForecastControl, Direct };
 
 void run_sentence_trials(const std::string& filename, const std::vector<Trial>& trials,
-                         SentenceCheck check = SentenceCheck::Report) {
+                         SentenceCheck check = SentenceCheck::Report, int cue_words = 2) {
   const auto path = test_data_dir() + "/../../configs/word_rows_2layer_text.yaml";
   auto cfg = htm_flow::load_region_config(path);
   ASSERT_EQ(cfg.layers.size(), 2u);
@@ -728,7 +961,11 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
     final_words.push_back(words.back());
   }
   ASSERT_EQ(std::set<std::string>(final_words.begin(), final_words.end()).size(), lines.size());
-  for (const auto& [n, train, seed, pooling, order_seed] : trials) {
+  ASSERT_GE(cue_words, 2);
+  ASSERT_GE(length - cue_words, 3);
+  for (const auto& trial : trials) {
+    const auto& [n, train, seed, pooling, order_seed] = trial;
+    SCOPED_TRACE(filename + " order " + std::to_string(order_seed));
     ASSERT_GE(static_cast<int>(lines.size()), n);
     cfg.layers[0].random_seed = seed;
     cfg.layers[1].random_seed = seed + 1;
@@ -751,17 +988,41 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
     }
     TextRuntime rt(cfg, std::make_unique<WordChunker>(WordChunker::from_string(text)),
                    encoder, "sentence_capacity");
-    rt.step((train - 1) * n * length);
+    if (check == SentenceCheck::Direct) {
+      check_direct_predictions(rt, trial, stream, length, cue_words);
+      continue;
+    }
+    const auto& top = rt.region().layer(1);
+    const bool check_forecast = check == SentenceCheck::Forecast || check == SentenceCheck::BothForecasts;
+    std::optional<htm_flow::diagnostics::PoolForecaster> forecast, top_forecast;
+    if (check_forecast || check == SentenceCheck::ForecastControl) {
+      forecast.emplace(rt.region().layer(0), top, length - cue_words);
+      top_forecast.emplace(top, top, length - cue_words);
+    }
+    // Train on every step, including windows that cross between lines.
+    // Freeze the associations before the first evaluation word.
+    const auto advance = [&]() {
+      rt.step(1);
+      if (forecast && rt.timestep() <= train * n * length) {
+        forecast->observe();
+        top_forecast->observe();
+      }
+    };
+    for (int i = 0; i < (train - 1) * n * length; ++i) advance();
     chat_htm::TokenDecoder endings[2];
     int ties[2] = {};
     int no_match[2] = {};
     std::vector<std::vector<int>> correct(2, std::vector<int>(n));
     std::map<std::string, WordProbe> probes;
-    std::vector<ContextProbe> context(length - 3);
+    std::vector<ContextProbe> context(length - cue_words - 1);
     ContextProbe animal_cells;
-    chat_htm::TokenDecoder pooled;
+    std::vector<std::vector<int>> pools(n);
     std::vector<int> early_endings(n);
+    std::vector<int> pool_hits(n), endpoint_hits(n);
+    std::vector<int> top_hits(n), top_endpoints(n);
+    double pool_f1 = 0.0, top_f1 = 0.0;
     int early_sequences = 0;
+    int carried_pools = 0;
     int recalled_sequences = 0;
     int carried_endings = 0;
     int empty_pools = 0;
@@ -769,7 +1030,7 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
     for (int j = (train - 1) * n; j < (train + 5) * n; ++j) {
       const int expected = stream[j];
       const auto step = [&]() {
-        rt.step(1);
+        advance();
         if (j >= train * n) {
           const auto& layer = rt.region().layer(1);
           const auto& winners = layer.active_column_indices();
@@ -787,19 +1048,38 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
       step();  // small
       step();  // animal
       if (j >= train * n) animal_cells.record(rt.region().layer(0), expected);
-      const auto& top = rt.region().layer(1);
+      for (int i = 2; i < cue_words; ++i) step();
+      htm_flow::diagnostics::PoolForecaster::Forecast future, from_top;
       if (j >= train * n) {
         const auto snap = top.snapshot();
-        const auto predicted = [&](int col) { return snap.column_cell_masks[col].predictive != 0; };
-        early_sequences += pooled.predict(predicted) == lines[expected];
+        std::vector<int> predicted, active;
+        for (int col = 0; col < top.num_columns(); ++col) {
+          if (snap.column_cell_masks[col].predictive) predicted.push_back(col);
+          if (snap.column_cell_masks[col].active) active.push_back(col);
+        }
+        early_sequences += closest_pool(pools, predicted) == expected;
+        carried_pools += closest_pool(pools, active) == expected;
+      }
+      if (forecast && j >= train * n) {
+        future = forecast->predict();
+        from_top = top_forecast->predict();
+        pool_hits[expected] += closest_pool(pools, future.pool) == expected;
+        top_hits[expected] += closest_pool(pools, from_top.pool) == expected;
+        const auto correct_endpoint = [&](const std::vector<int>& endpoint) {
+          return endings[1].predict([&](int col) {
+            return std::binary_search(endpoint.begin(), endpoint.end(), col);
+          }) == final_words[expected];
+        };
+        endpoint_hits[expected] += correct_endpoint(future.endpoint);
+        top_endpoints[expected] += correct_endpoint(from_top.endpoint);
       }
       std::map<int, int> suffix;
-      for (int pos = 0; pos < length - 3; ++pos) {
+      for (int pos = 0; pos < length - cue_words - 1; ++pos) {
         step();
         for (int col : top.active_column_indices()) ++suffix[col];
         if (j >= train * n) {
           context[pos].record(rt.region().layer(0), expected);
-          if (pos == length - 5) {
+          if (pos == length - cue_words - 3) {
             const auto snap = top.snapshot();
             const auto choice = endings[1].predict([&](int col) {
               return snap.column_cell_masks[col].predictive != 0;
@@ -829,35 +1109,69 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
       step();
       // Compare the forecast with what we can recognise after the words arrive.
       for (int col : top.active_column_indices()) ++suffix[col];
+      std::vector<int> repeated;
+      for (const auto& [col, count] : suffix) {
+        if (count >= 2) repeated.push_back(col);
+      }
       if (j < train * n) {
-        std::vector<int> repeated;
-        for (const auto& [col, count] : suffix) {
-          if (count >= 2) repeated.push_back(col);
-        }
         empty_pools += repeated.empty();
-        pooled.observe(lines[expected], repeated);
+        pools[expected] = repeated;
         for (int l = 0; l < 2; ++l) {
           const auto& cols = rt.region().layer(l).active_column_indices();
           ASSERT_FALSE(cols.empty());
           endings[l].observe(rt.last_word(), cols);
         }
       } else {
-        const auto observed = pooled.predict([&](int col) {
-          const auto it = suffix.find(col);
-          return it != suffix.end() && it->second >= 2;
-        });
-        recalled_sequences += observed == lines[expected];
+        if (forecast) {
+          pool_f1 += pool_similarity(future.pool, repeated);
+          top_f1 += pool_similarity(from_top.pool, repeated);
+        }
+        recalled_sequences += closest_pool(pools, repeated) == expected;
       }
     }
     const int early_hits = std::accumulate(early_endings.begin(), early_endings.end(), 0);
     const double mean_bursts = burst_sum / (n * 5 * length);
-    std::cout << filename << " TP=" << pooling << " order_seed=" << order_seed
-              << " L1 pooled suffix after animal=" << early_sequences << "/" << n * 5
+    const int forecasts = std::accumulate(pool_hits.begin(), pool_hits.end(), 0);
+    pool_f1 /= n * 5;
+    top_f1 /= n * 5;
+    std::cout << filename << " TP=" << pooling << " order_seed=" << order_seed;
+    if (forecast) {
+      std::cout << " diagnostic horizon=" << length - cue_words
+              << " forecast=" << forecasts << "/" << n * 5 << " pool F1=" << pool_f1
+              << " endpoint=" << std::accumulate(endpoint_hits.begin(), endpoint_hits.end(), 0)
+              << "/" << n * 5 << " L1-only=" << std::accumulate(top_hits.begin(), top_hits.end(), 0)
+              << "/" << n * 5 << " L1-only F1=" << top_f1
+              << " L1-only endpoint=" << std::accumulate(top_endpoints.begin(), top_endpoints.end(), 0)
+              << "/" << n * 5;
+    }
+    std::cout << " one-step vs pool=" << early_sequences << "/" << n * 5
+              << " carried vs pool=" << carried_pools << "/" << n * 5
               << " observed suffix=" << recalled_sequences << "/" << n * 5
               << " empty training pools=" << empty_pools << "/" << n
               << " ending two steps ahead=" << early_hits << "/" << n * 5
               << " carried winners=" << carried_endings << "/" << n * 5
               << " mean burst fraction=" << mean_bursts << '\n';
+    if (check == SentenceCheck::ForecastControl) continue;
+    if (check_forecast) {
+      EXPECT_EQ(empty_pools, 0);
+      EXPECT_GE(recalled_sequences, 4 * n);
+      EXPECT_GE(forecasts, 4 * n);
+      EXPECT_GT(forecasts, early_sequences);
+      EXPECT_GT(forecasts, carried_pools);
+      EXPECT_GE(pool_f1, 0.8);
+      if (check == SentenceCheck::BothForecasts) EXPECT_GE(top_f1, 0.8);
+      EXPECT_LE(mean_bursts, 0.10);
+      for (int i = 0; i < n; ++i) {
+        SCOPED_TRACE(final_words[i]);
+        EXPECT_GE(pool_hits[i], 4);
+        EXPECT_GE(endpoint_hits[i], 4);
+        if (check == SentenceCheck::BothForecasts) {
+          EXPECT_GE(top_hits[i], 4);
+          EXPECT_GE(top_endpoints[i], 4);
+        }
+      }
+      continue;
+    }
     if (check == SentenceCheck::ExtendedPooling) {
       EXPECT_EQ(empty_pools, 0);
       EXPECT_GE(recalled_sequences, 4 * n);
@@ -867,9 +1181,9 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
     }
     std::cout << "L0 animal learning patterns=" << animal_cells.learning.size()
               << " shared=" << ContextProbe::shared(animal_cells.learning) << '\n';
-    for (int i = 0; i < length - 3; ++i) {
+    for (int i = 0; i < length - cue_words - 1; ++i) {
       const auto& pos = context[i];
-      std::cout << "L0 word=" << i + 3 << " learning patterns=" << pos.learning.size()
+      std::cout << "L0 word=" << i + cue_words + 1 << " learning patterns=" << pos.learning.size()
                 << " shared=" << ContextProbe::shared(pos.learning)
                 << " shared active patterns=" << ContextProbe::shared(pos.animals) << " bursts=" << pos.bursts
                 << " multi-cell winners=" << pos.multi << '\n';
@@ -950,7 +1264,8 @@ TEST(TextHTMIntegration, DISABLED_LongerSentenceDiagnosis) {
   // 2. Test four endings that depend on both the animal and the verb.
   // Pass per layer: at least four correct predictions per ending in five trials.
   run_sentence_trials("sentence_capacity_long.txt", {{3, 20, 123}, {3, 20, 123, true, 91}});
-  run_sentence_trials("sentence_capacity_pairs.txt", {{4, 20, 123}, {4, 20, 123, true, 91}});
+  run_sentence_trials("sentence_capacity_pairs.txt", {{4, 20, 123}, {4, 20, 123, true, 91}},
+                      SentenceCheck::Report, 3);
   run_sentence_trials("sentence_capacity.txt", {{4, 20, 123}});
 }
 
@@ -968,6 +1283,67 @@ TEST(TextHTMIntegration, ExtendedPoolingKeepsTwoStepPredictions) {
   // Layer 1 beats carried winners and bursts <=10%.
   // Layer 0 keeps the contexts separate and scores >=4/5 for each ending.
   run_sentence_trials("sentence_capacity.txt", {{3, 60, 123}}, SentenceCheck::ExtendedPooling);
+}
+
+TEST(TextHTMIntegration, DISABLED_ForecastsThreeWordsAfterAnimal) {
+  // 1. Train on all overlapping three-word windows. Freeze the forecast.
+  // 2. Predict after the animal, before "likes warm" and the final word.
+  // Pass: >=4/5 per pool and ending, mean pool F1 >=0.8 and bursts <=10%.
+  run_sentence_trials("sentence_capacity.txt", {{3, 60, 123}, {3, 60, 123, true, 91}},
+                      SentenceCheck::Forecast);
+}
+
+TEST(TextHTMIntegration, DISABLED_ForecastsAcrossFiveSharedWords) {
+  // 1. Shuffle the sentences and train on every six-word window.
+  // 2. Predict the pool and the ending before the five shared words arrive.
+  // Pass: >=4/5 per pool and ending, mean pool F1 >=0.8 and bursts <=10%.
+  run_sentence_trials("sentence_capacity_long.txt", {{3, 60, 123}, {3, 60, 123, true, 91}},
+                      SentenceCheck::Forecast);
+}
+
+TEST(TextHTMIntegration, DISABLED_ForecastsFourWordsFromAnimalAndVerb) {
+  // 1. Train on two animals crossed with two verbs.
+  // 2. Predict before "fresh food near" and the place name.
+  // Pass in both orders: >=4/5 per pool and ending, mean F1 >=0.8 and bursts <=10%.
+  run_sentence_trials("sentence_capacity_pairs.txt", {{4, 20, 123}, {4, 20, 123, true, 91}},
+                      SentenceCheck::Forecast, 3);
+}
+
+TEST(TextHTMIntegration, DISABLED_ForecastsEightWordsFromAnimalAndVerb) {
+  // 1. Train on four eleven-word sentences. Neither cue alone gives the answer.
+  // 2. Predict after the verb using Layer 0 and then Layer 1 as context.
+  // Pass for both layers and orders: >=4/5 per pool and ending, F1 >=0.8 and bursts <=10%.
+  run_sentence_trials("sentence_capacity_complex.txt", {{4, 20, 123}, {4, 20, 123, true, 91}},
+                      SentenceCheck::BothForecasts, 3);
+}
+
+TEST(TextHTMIntegration, RecognisesBothPhrasesWithoutSustainedBursting) {
+  // 1. Record Layer 1 predictions after the place, before "and then finds ...".
+  // 2. Check the same segments with repeated learning cells only, then without them.
+  // 3. Count predictions from pooling and sequence segments separately.
+  // Pass: both phrases are recognisable, segment counts agree and bursts stay <=10%.
+  // Report prediction accuracy separately. No forecaster runs in this test.
+  run_sentence_trials("sentence_capacity_complex.txt", {{4, 20, 123}, {4, 20, 123, true, 91}},
+                      SentenceCheck::Direct, 7);
+}
+
+TEST(TextHTMIntegration, DISABLED_DirectPoolPredictionDiagnosis) {
+  // 1. Repeat the two training orders with pooling off.
+  // 2. Check the same predictions before the second phrase starts.
+  // Pass: no pooling segment contributes, both phrases are recognised and bursts stay <=10%.
+  run_sentence_trials("sentence_capacity_complex.txt", {{4, 20, 123, false}, {4, 20, 123, false, 91}},
+                      SentenceCheck::Direct, 7);
+}
+
+TEST(TextHTMIntegration, DISABLED_PoolForecastControls) {
+  // 1. Test the eight-step forecast with Layer 1 pooling off.
+  // 2. Repeat with two more training orders and pooling on.
+  // Report all scores. A strong off score means the forecast alone
+  // cannot show that temporal pooling caused the improvement.
+  run_sentence_trials("sentence_capacity_complex.txt",
+                      {{4, 20, 123, false}, {4, 20, 123, false, 91},
+                       {4, 20, 123, true, 73}, {4, 20, 123, true, 147}},
+                      SentenceCheck::ForecastControl, 3);
 }
 
 TEST(TextHTMIntegration, RemembersAnimalAcrossTwoSharedWords) {
