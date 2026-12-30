@@ -1,5 +1,22 @@
 # Can the HTM predict the next phrase?
 
+## Current experimental results
+
+For “and finds …”, direct Layer 1 predictions across shuffles 42,
+91, 17 and 73 improved from **53/80 to 72/80** after 20 passes and
+from **47/80 to 72/80** after 60. In shuffle 17, a single returning
+column had prevented distinct soup and corn pools from forming.
+In shuffle 91, sequence memory and pooling both replaced useful segments.
+After the changes, that shuffle scored 19/20 at 20 passes (down one)
+and 20/20 at 60 passes (up eight).
+
+Shuffle 73 still misses every soup prediction, even after the soup
+pool forms. Shuffle 17 still misses milk. See the
+[trace, controls and next experiments](TEMPORAL_POOLING_FIX_PLAN.md).
+The sections below describe the original branch unless marked otherwise.
+
+## Baseline at dcbd2eb
+
 The network recognises two familiar phrases more reliably than it
 predicts the second from the first. In the four-sentence test, Layer 1
 identified each phrase on **40/40** trials after reading it. Before the
@@ -253,7 +270,7 @@ numbers are mean fractions of Layer 1 winners that burst per word.
   and measured 2.5% in order 42. This fixed sustained bursting in these
   runs, not prediction of the next phrase.
 
-## Reproduce the results
+## Reproduce the results on the current working tree
 
 Run from the `chat_htm` root with a configured build directory.
 The [integration tests](../tests/integration/test_text_htm.cpp) print
@@ -266,13 +283,26 @@ cmake --build build --target chat_htm_tests
 ./build/chat_htm_tests --gtest_also_run_disabled_tests \
   --gtest_filter='*RecognisesBothPhrases*:*DirectPoolPredictionDiagnosis'
 
+# Learned short pools, controls and the interleaved return.
+./build/chat_htm_tests --gtest_also_run_disabled_tests \
+  --gtest_filter='*LearnsDisjointSuffix*:*DisjointSuffixControls:*InterleavedSuffixDiagnosis'
+
+# Distinct references and retention after extended training.
+./build/chat_htm_tests --gtest_filter='*SeparatesShortSuffixPools*:*RetainsShortSuffixForecast*'
+./build/chat_htm_tests --gtest_also_run_disabled_tests \
+  --gtest_filter='*ShortSuffixSupportDiagnosis'
+
+# Known recognition failure on shuffle 73 at 20 passes.
+./build/chat_htm_tests --gtest_also_run_disabled_tests \
+  --gtest_filter='*DisjointGeneralisationDiagnosis'
+
 # Bursting after enabling pooling and after longer training.
 ./build/chat_htm_tests --gtest_filter='*DelayedProfilePools*:*ExtendedPoolingKeeps*'
 
 # Separate forecaster and pooling-off comparison.
 ./build/chat_htm_tests --gtest_also_run_disabled_tests --gtest_filter='*Forecasts*:*PoolForecastControls'
 
-# Next-word checks. The strict two-layer check still fails in Layer 1.
+# Next-word checks for the three familiar sentences.
 ./build/chat_htm_tests --gtest_filter='*LayerZeroKeeps*:*ExtendedPoolingKeeps*:*RemembersAnimal*'
 
 # More sentences, training lengths and orders.
@@ -280,7 +310,7 @@ cmake --build build --target chat_htm_tests
   --gtest_filter='*ThreeSentenceDiagnosis:*LongerSentenceDiagnosis:*ShortSentenceCapacity*'
 ```
 
-The direct tests check recognition, segment counts and a 10% limit on
-bursting. They **report** prediction accuracy. Passing does not mean
-the network predicted the next phrase correctly. The temporary builds
-above are comparisons, not configuration options.
+The enabled prediction tests check each ending, immediate winner
+coverage, recognition and a 10% burst limit. The separate order 17
+collision test requires full recognition and reports prediction accuracy. Several optional diagnostics only report accuracy. Check
+the individual counts even when a diagnostic passes.

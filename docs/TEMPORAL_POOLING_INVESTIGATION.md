@@ -1,5 +1,22 @@
 # Can one learned sequence predict the next?
 
+## Current experimental results
+
+For “and finds …”, direct Layer 1 predictions across shuffles 42,
+91, 17 and 73 improved from **53/80 to 72/80** after 20 passes and
+from **47/80 to 72/80** after 60. In shuffle 17, a single returning
+column had prevented distinct soup and corn pools from forming.
+In shuffle 91, sequence memory and pooling both replaced useful segments.
+After the changes, that shuffle scored 19/20 at 20 passes (down one)
+and 20/20 at 60 passes (up eight).
+
+Shuffle 73 still misses every soup prediction, even after the soup
+pool forms. Shuffle 17 still misses milk. See the
+[trace, controls and next experiments](TEMPORAL_POOLING_FIX_PLAN.md).
+The sections below describe the original branch unless marked otherwise.
+
+## Baseline at dcbd2eb
+
 Layer 1 recognised each phrase in **40 of 40 trials** but predicted the
 second phrase before it started in **5 of 40**. Copying the currently
 active columns also scored 5/40. All five HTM successes came from one
@@ -46,7 +63,13 @@ Only a unique correct match counts. The network never receives the pools.
   with pooling off. It started after the verb, not the place name. The
   caller told it to look eight words ahead.
 
-## What to investigate next
+## Next investigation on the working tree
+
+Start with the loss of the distinguishing column in order 91 and the
+identical pools in order 17. The [investigation plan](TEMPORAL_POOLING_FIX_PLAN.md#what-still-fails-and-what-to-investigate-next)
+lists the segment trace, controls and equal-density experiment.
+
+## Original investigation priorities
 
 1. **Trace the first word.** For each column that repeats later, record
    its prediction after the place name, its connected input overlap at
@@ -77,8 +100,8 @@ pooling off and with the current active columns copied forward.
 Aim for at least four correct predictions in five attempts **for each
 ending in each order**. Check that short-sentence prediction, separation
 of unrelated sequences and low bursting survive longer training. The
-current test reports phrase accuracy. A passing test does not mean the
-layer meets this goal.
+enabled direct tests enforce the per-ending criterion. Some optional
+diagnostics only report the scores.
 
 See [sentence experiments](SENTENCE_CAPACITY.md#reproduce-the-results)
 for commands and [the pooling algorithm](../htm_flow/docs/TEMPORAL_POOLER.md)

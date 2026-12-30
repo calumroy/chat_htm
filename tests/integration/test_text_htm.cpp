@@ -787,21 +787,45 @@ std::vector<int> repeated_columns(const std::vector<int>& counts) {
   return columns;
 }
 
+enum class SentenceCheck { Report, LayerZero, BothLayers, ExtendedPooling, Forecast, BothForecasts,
+                           ForecastControl, Direct, DirectAccuracy, LearnedPool, EmptyPoolControl };
+
 void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::vector<int>& stream,
-                              int length, int split) {
+                              const std::vector<int>& lengths, int split, SentenceCheck check) {
   const auto& top = rt.region().layer(1);
   const auto& cfg = top.config();
   ASSERT_TRUE(cfg.use_learning_context);
   ASSERT_TRUE(cfg.unique_sequence_targets);
   const int n = trial.sentences;
   const int training_lines = trial.passes * n;
-  rt.step((training_lines - n) * length);
+  const int words_per_pass = std::accumulate(lengths.begin(), lengths.begin() + n, 0);
+  rt.step((trial.passes - 1) * words_per_pass);
   std::vector<std::vector<int>> first(n), second(n);
   std::vector<int> correct(n);
   int recognised_first = 0, recognised_second = 0, empty_start = 0;
   int copied = 0, repeated_only = 0, new_only = 0, both_correct = 0;
   int enough = 0, any_repeated_prediction = 0, target_hits = 0, targets = 0, at_first_word = 0;
   int pooling_hits = 0, sequence_hits = 0, both_hits = 0, no_pooling_segment = 0;
+  // Compare the native prediction with both the first input and the whole pool.
+  // Measure split sensitivity on the same stream one and two words later.
+  int predicted_count = 0, pooling_count = 0;
+  int next_hits = 0, next_count = 0, after_first = 0, after_second = 0;
+  int below = 0, lost = 0, predicted_below = 0, predicted_lost = 0;
+  std::map<int, int> target_overlap, target_potential, winner_overlap;
+  ContextProbe lower_split, upper_split, lower_first, upper_first;
+  // Count shared winners by position. A column can occur in several
+  // pairs, but still counts only once in the scored pool.
+  std::map<std::pair<int, int>, int> shared_winners;
+  int empty_pools = 0;
+  // Replay the identical Layer 0 outputs through a separate spatial
+  // control. With zero proximal permanences and no increments it can
+  // select columns only via potential overlap and tie breaking. Its
+  // predictions are never read or fed back into the trained network.
+  auto control_cfg = cfg;
+  control_cfg.temp_enabled = false;
+  control_cfg.spatial_permanence_inc = 0.0f;
+  htm_flow::HTMLayer spatial_control(control_cfg);
+  int identical_winners = 0, suffix_steps = 0;
   int pooling_predictions = 0, sequence_predictions = 0, near_threshold = 0;
   double burst_sum = 0;
   for (int j = training_lines - n; j < static_cast<int>(stream.size()); ++j) {
@@ -835,6 +859,8 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
     std::vector<int> prediction;
     std::vector<int> pooling_support(top.num_columns(), -1), sequence_support(top.num_columns(), -1);
     if (scoring) {
+      lower_split.record(rt.region().layer(0), id);
+      upper_split.record(top, id);
       const auto snap = top.snapshot();
       std::vector<bool> all(top.num_columns() * cfg.cells_per_column);
       std::vector<bool> repeated(all.size()), fresh(all.size());
@@ -866,6 +892,8 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
         if (pooling_support[col] > cfg.activation_threshold) pooling_cols.push_back(col);
         if (sequence_support[col] > cfg.activation_threshold) sequence_cols.push_back(col);
       }
+      predicted_count += prediction.size();
+      pooling_count += pooling_cols.size();
       pooling_predictions += closest_pool(second, pooling_cols) == id;
       sequence_predictions += closest_pool(second, sequence_cols) == id;
       const auto from_repeated = predict(repeated);
@@ -874,6 +902,14 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
       recognised_first += closest_pool(first, repeated_columns(wins)) == id;
       const bool hit = closest_pool(second, prediction) == id;
       const bool repeated_hit = closest_pool(second, from_repeated) == id;
+      if (!hit && check == SentenceCheck::Direct) {
+        // Inspect the frozen target before any suffix input changes the segments.
+        std::cout << "Miss at step " << top.timestep() << " ending " << id
+                  << " best pooling support (column=active targets)";
+        if (second[id].empty()) std::cout << " empty reference";
+        for (int col : second[id]) std::cout << " " << col << "=" << pooling_support[col];
+        std::cout << " required=" << cfg.activation_threshold + 1 << '\n';
+      }
       correct[id] += hit;
       repeated_only += repeated_hit;
       both_correct += hit && repeated_hit;
@@ -884,8 +920,51 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
     }
     std::fill(wins.begin(), wins.end(), 0);
     std::vector<bool> initial(top.num_columns());
-    for (int word = split + 1; word <= length; ++word) {
+    std::vector<std::vector<int>> suffix_winners;
+    std::vector<int> overlap(top.num_columns()), potential(top.num_columns());
+    for (int word = split + 1; word <= lengths[id]; ++word) {
       advance();
+      if (scoring) {
+        auto current = top.active_column_indices();
+        std::sort(current.begin(), current.end());
+        spatial_control.set_input(rt.region().layer(0).output());
+        spatial_control.step();
+        auto control = spatial_control.active_column_indices();
+        std::sort(control.begin(), control.end());
+        identical_winners += current == control;
+        ++suffix_steps;
+        for (int i = 0; i < static_cast<int>(suffix_winners.size()); ++i) {
+          const auto& earlier = suffix_winners[i];
+          shared_winners[{i + 1, word - split}] += std::count_if(earlier.begin(), earlier.end(),
+              [&](int col) { return std::binary_search(current.begin(), current.end(), col); });
+        }
+        suffix_winners.push_back(std::move(current));
+      }
+      if (scoring && word <= split + 2) {
+        const auto snap = top.snapshot();
+        std::vector<int> later;
+        for (int col = 0; col < top.num_columns(); ++col) {
+          if (snap.column_cell_masks[col].predictive) later.push_back(col);
+          if (word == split + 1) {
+            // Drop the fractional tie breaker from the stored pre-learning score.
+            const auto query = top.query_proximal(col % cfg.num_column_cols, col / cfg.num_column_cols);
+            overlap[col] = static_cast<int>(query.overlap);
+            potential[col] = static_cast<int>(query.potential_overlap);
+          }
+        }
+        if (word == split + 1) {
+          after_first += closest_pool(second, later) == id;
+          lower_first.record(rt.region().layer(0), id);
+          upper_first.record(top, id);
+          for (int col : top.active_column_indices()) {
+            ++winner_overlap[overlap[col]];
+            next_hits += std::binary_search(prediction.begin(), prediction.end(), col);
+            ++next_count;
+          }
+        } else {
+          after_second += closest_pool(second, later) == id;
+        }
+      }
       for (int col : top.active_column_indices()) {
         ++wins[col];
         if (word == split + 1) initial[col] = true;
@@ -896,9 +975,22 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
       second[id] = actual;
       continue;
     }
+    empty_pools += actual.empty();
     recognised_second += closest_pool(second, actual) == id;
     for (int col : actual) {
       at_first_word += initial[col];
+      ++target_overlap[overlap[col]];
+      ++target_potential[potential[col]];
+      if (!initial[col]) {
+        const bool predicted = std::binary_search(prediction.begin(), prediction.end(), col);
+        if (overlap[col] < cfg.min_overlap) {
+          ++below;
+          predicted_below += predicted;
+        } else {
+          ++lost;
+          predicted_lost += predicted;
+        }
+      }
       ++targets;
       target_hits += std::binary_search(prediction.begin(), prediction.end(), col);
       const bool pooled = pooling_support[col] > cfg.activation_threshold;
@@ -911,8 +1003,61 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
     }
   }
   const int trials = static_cast<int>(stream.size()) - training_lines;
-  const double mean_bursts = burst_sum / (trials * length);
+  const double mean_bursts = burst_sum / ((trials / n) * words_per_pass);
+  const auto [shortest, longest] = std::minmax_element(lengths.begin(), lengths.begin() + n);
+  std::cout << "Frozen suffix winners by ending";
+  for (int i = 0; i < n; ++i) {
+    std::cout << " [" << i << "]";
+    for (int col : second[i]) std::cout << " " << col;
+  }
+  std::cout << '\n';
+  std::cout << "Suffix length=" << *shortest - split;
+  if (*longest != *shortest) std::cout << ".." << *longest - split;
+  std::cout << " same winners as spatial control=" << identical_winners << "/" << suffix_steps
+            << " empty pools=" << empty_pools << "/" << trials
+            << " shared winners by position pair";
+  int pair_count = 0;
+  for (const auto& [positions, count] : shared_winners) {
+    std::cout << " " << positions.first << "-" << positions.second << "=" << count;
+    pair_count += count;
+  }
+  std::cout << '\n';
+  EXPECT_GE(pair_count, targets);
+  EXPECT_EQ(suffix_steps, (trials / n) * words_per_pass - trials * split);
+  std::cout << "At split: L0/L1 learning patterns=" << lower_split.learning.size()
+            << "/" << upper_split.learning.size()
+            << " shared across endings=" << ContextProbe::shared(lower_split.learning)
+            << "/" << ContextProbe::shared(upper_split.learning) << '\n';
+  std::cout << "First word: predicted winners=" << next_hits << "/" << next_count
+            << " distinct active patterns L0/L1=" << lower_first.animals.size() << "/" << upper_first.animals.size()
+            << " below minimum=" << below << " predicted below=" << predicted_below
+            << " lost above minimum=" << lost << " predicted losers=" << predicted_lost
+            << " match after first/second word=" << after_first << "/" << after_second
+            << " target overlap (count:frequency)";
+  for (auto [value, count] : target_overlap) std::cout << " " << value << ":" << count;
+  std::cout << " target potential";
+  for (auto [value, count] : target_potential) std::cout << " " << value << ":" << count;
+  std::cout << " winner overlap";
+  for (auto [value, count] : winner_overlap) std::cout << " " << value << ":" << count;
+  std::cout << '\n';
+  std::cout << "Predicted columns=" << predicted_count << " by pooling=" << pooling_count
+            << " outside first word=" << predicted_count - next_hits
+            << " outside actual pool=" << predicted_count - target_hits << '\n';
+  EXPECT_EQ(below + lost + at_first_word, targets);
+  if (check == SentenceCheck::LearnedPool) {
+    EXPECT_LT(identical_winners, suffix_steps);
+    EXPECT_EQ(empty_pools, 0);
+    EXPECT_GT(shared_winners[std::make_pair(2, 3)], 0);
+  }
+  if (check == SentenceCheck::DirectAccuracy || check == SentenceCheck::LearnedPool) {
+    for (int i = 0; i < n; ++i) EXPECT_GE(correct[i], 4) << "ending index " << i;
+    EXPECT_GT(pooling_predictions, copied);
+    EXPECT_GT(pooling_predictions, sequence_predictions);
+    EXPECT_GE(pooling_predictions, 4 * n);
+    EXPECT_GE(next_hits, 0.9 * next_count);
+  }
   std::cout << "Direct prediction, pooling=" << trial.pooling << " order=" << trial.order_seed
+            << " seed=" << trial.seed << " passes=" << trial.passes
             << " trials=" << trials << " empty after verb=" << empty_start
             << " recognised first/second=" << recognised_first << "/" << recognised_second
             << " predicted=" << std::accumulate(correct.begin(), correct.end(), 0)
@@ -930,15 +1075,21 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
   for (int hits : correct) std::cout << " " << hits;
   std::cout << '\n';
   EXPECT_EQ(recognised_first, trials);
-  EXPECT_EQ(recognised_second, trials);
-  EXPECT_GT(targets, at_first_word);
+  if (check == SentenceCheck::EmptyPoolControl) {
+    // Only this negative control expects an empty reference and no hits.
+    EXPECT_EQ(identical_winners, suffix_steps);
+    EXPECT_EQ(empty_pools, trials);
+    EXPECT_EQ(targets, 0);
+    EXPECT_EQ(recognised_second, 0);
+    for (int hits : correct) EXPECT_EQ(hits, 0);
+  } else {
+    EXPECT_EQ(recognised_second, trials);
+    EXPECT_GT(targets, at_first_word);
+  }
   EXPECT_EQ(target_hits, pooling_hits + sequence_hits - both_hits);
   EXPECT_LE(mean_bursts, 0.10);
   if (!trial.pooling) EXPECT_EQ(no_pooling_segment, targets);
 }
-
-enum class SentenceCheck { Report, LayerZero, BothLayers, ExtendedPooling, Forecast, BothForecasts,
-                           ForecastControl, Direct };
 
 void run_sentence_trials(const std::string& filename, const std::vector<Trial>& trials,
                          SentenceCheck check = SentenceCheck::Report, int cue_words = 2) {
@@ -951,18 +1102,26 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
   ASSERT_TRUE(file) << filename;
   std::vector<std::string> lines;
   std::vector<std::string> final_words;
+  const bool direct = check == SentenceCheck::Direct || check == SentenceCheck::DirectAccuracy ||
+                      check == SentenceCheck::LearnedPool || check == SentenceCheck::EmptyPoolControl;
+  if (check == SentenceCheck::EmptyPoolControl) cfg.layers[1].temp_learn_disjoint_inputs = false;
+  std::vector<int> lengths;
   int length = 0;
   for (std::string line; std::getline(file, line); ) {
     const auto words = WordChunker::from_string(line).words();
     ASSERT_GE(words.size(), 5u);
     if (lines.empty()) length = static_cast<int>(words.size());
-    ASSERT_EQ(words.size(), static_cast<size_t>(length));
+    if (!direct) {
+      ASSERT_EQ(words.size(), static_cast<size_t>(length));
+    }
+    lengths.push_back(static_cast<int>(words.size()));
+    ASSERT_GE(lengths.back() - cue_words, 3);
     lines.push_back(line);
     final_words.push_back(words.back());
   }
   ASSERT_EQ(std::set<std::string>(final_words.begin(), final_words.end()).size(), lines.size());
   ASSERT_GE(cue_words, 2);
-  ASSERT_GE(length - cue_words, 3);
+  ASSERT_FALSE(lines.empty());
   for (const auto& trial : trials) {
     const auto& [n, train, seed, pooling, order_seed] = trial;
     SCOPED_TRACE(filename + " order " + std::to_string(order_seed));
@@ -988,8 +1147,8 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
     }
     TextRuntime rt(cfg, std::make_unique<WordChunker>(WordChunker::from_string(text)),
                    encoder, "sentence_capacity");
-    if (check == SentenceCheck::Direct) {
-      check_direct_predictions(rt, trial, stream, length, cue_words);
+    if (direct) {
+      check_direct_predictions(rt, trial, stream, lengths, cue_words, check);
       continue;
     }
     const auto& top = rt.region().layer(1);
@@ -1321,9 +1480,100 @@ TEST(TextHTMIntegration, RecognisesBothPhrasesWithoutSustainedBursting) {
   // 1. Record Layer 1 predictions after the place, before "and then finds ...".
   // 2. Check the same segments with repeated learning cells only, then without them.
   // 3. Count predictions from pooling and sequence segments separately.
-  // Pass: both phrases are recognisable, segment counts agree and bursts stay <=10%.
-  // Report prediction accuracy separately. No forecaster runs in this test.
+  // Require >=4/5 for each ending, a pooling advantage, >=90% next-word
+  // winner recall and <=10% bursts. No external forecaster runs here.
   run_sentence_trials("sentence_capacity_complex.txt", {{4, 20, 123}, {4, 20, 123, true, 91}},
+                      SentenceCheck::DirectAccuracy, 7);
+}
+
+TEST(TextHTMIntegration, DISABLED_DirectSharedPlaceDiagnosis) {
+  // The word before the split is identical. Only earlier context distinguishes the endings.
+  run_sentence_trials("sentence_capacity_shared_place.txt", {{4, 20, 123}, {4, 20, 123, true, 91}},
+                      SentenceCheck::Direct, 7);
+}
+
+TEST(TextHTMIntegration, PredictsLongerSuffixBeforeFirstWord) {
+  // Same split, thresholds and scoring as the four-word suffix.
+  run_sentence_trials("sentence_capacity_long_suffix.txt", {{4, 20, 123}, {4, 20, 123, true, 91}},
+                      SentenceCheck::DirectAccuracy, 7);
+}
+
+TEST(TextHTMIntegration, LearnsDisjointSuffixBeforeFirstWord) {
+  // Apply the original prediction gate to suffixes with no shared cold winners.
+  run_sentence_trials("sentence_capacity_short_suffix.txt",
+                      {{4, 20, 123}, {4, 20, 123, true, 91}}, SentenceCheck::LearnedPool, 7);
+}
+
+TEST(TextHTMIntegration, SeparatesShortSuffixPoolsAfterIncidentalOverlap) {
+  // Soup and corn previously shared the same singleton reference in this
+  // shuffle. A tie cannot pass the direct test's full recognition check.
+  run_sentence_trials("sentence_capacity_short_suffix.txt",
+                      {{4, 20, 123, true, 17}}, SentenceCheck::Direct, 7);
+}
+
+TEST(TextHTMIntegration, RetainsShortSuffixForecastAfterExtendedTraining) {
+  // Check the original per-ending requirement after the segment turnover
+  // that previously removed every corn prediction in order 91.
+  run_sentence_trials("sentence_capacity_short_suffix.txt",
+                      {{4, 60, 123, true, 91}}, SentenceCheck::LearnedPool, 7);
+}
+
+TEST(TextHTMIntegration, DISABLED_DisjointSuffixControls) {
+  // Isolate the new proximal update while retaining repeat-context segments.
+  // Then disable all pooling and use the same two orders.
+  run_sentence_trials("sentence_capacity_short_suffix.txt",
+                      {{4, 20, 123}, {4, 20, 123, true, 91},
+                       {4, 20, 123, false}, {4, 20, 123, false, 91}}, SentenceCheck::EmptyPoolControl, 7);
+}
+
+TEST(TextHTMIntegration, DISABLED_DisjointGeneralisationDiagnosis) {
+  run_sentence_trials("sentence_capacity_short_suffix.txt",
+                      {{4, 20, 123, true, 73}, {4, 20, 123, true, 17},
+                       {4, 60, 123}, {4, 60, 123, true, 91},
+                       {4, 60, 123, true, 73}, {4, 60, 123, true, 17}}, SentenceCheck::Direct, 7);
+}
+
+TEST(TextHTMIntegration, DISABLED_ShortSuffixSupportDiagnosis) {
+  // Repeat with a fresh shuffle and a different initial seed, then
+  // inspect missed predictions after longer training on the two hard orders.
+  run_sentence_trials("sentence_capacity_short_suffix.txt",
+                      {{4, 20, 123, true, 101}, {4, 20, 124, true, 91},
+                       {4, 60, 123, true, 73}, {4, 60, 123, true, 17}}, SentenceCheck::Direct, 7);
+}
+
+TEST(TextHTMIntegration, DISABLED_InterleavedSuffixDiagnosis) {
+  run_sentence_trials("sentence_capacity_now_suffix.txt",
+                      {{4, 20, 123}, {4, 20, 123, true, 91},
+                       {4, 20, 123, false}, {4, 20, 123, false, 91},
+                       {4, 60, 123}, {4, 60, 123, true, 91}}, SentenceCheck::Direct, 7);
+}
+
+TEST(TextHTMIntegration, DISABLED_DirectSuffixLengthDiagnosis) {
+  // Delete one token at a time from "and then finds ...". Keep the
+  // recognition failures visible if an ending has no repeated columns.
+  for (const auto* file : {"sentence_capacity_without_finds.txt", "sentence_capacity_short_suffix.txt"}) {
+    std::cout << file << '\n';
+    run_sentence_trials(file, {{4, 20, 123}, {4, 20, 123, true, 91}}, SentenceCheck::Direct, 7);
+  }
+}
+
+TEST(TextHTMIntegration, DISABLED_MixedSuffixDiagnosis) {
+  // The scorer uses each line's length. The layer only sees the shuffled
+  // word stream, with no breaks between the two lengths.
+  run_sentence_trials("sentence_capacity_mixed_suffix.txt", {{4, 20, 123}, {4, 20, 123, true, 91}},
+                      SentenceCheck::DirectAccuracy, 7);
+}
+
+TEST(TextHTMIntegration, DISABLED_LongSuffixControls) {
+  run_sentence_trials("sentence_capacity_long_suffix.txt",
+                      {{4, 20, 123, false}, {4, 20, 123, false, 91}}, SentenceCheck::Direct, 7);
+  run_sentence_trials("sentence_capacity_long_suffix.txt",
+                      {{4, 60, 123}, {4, 60, 123, true, 91}}, SentenceCheck::DirectAccuracy, 7);
+}
+
+TEST(TextHTMIntegration, DISABLED_DirectGeneralisationDiagnosis) {
+  run_sentence_trials("sentence_capacity_complex.txt", {{4, 20, 123, true, 73}, {4, 20, 456, true, 91},
+                                                       {4, 60, 123}, {4, 60, 123, true, 91}},
                       SentenceCheck::Direct, 7);
 }
 
