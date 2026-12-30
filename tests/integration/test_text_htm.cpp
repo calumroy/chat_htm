@@ -1518,6 +1518,13 @@ TEST(TextHTMIntegration, RetainsShortSuffixForecastAfterExtendedTraining) {
                       {{4, 60, 123, true, 91}}, SentenceCheck::LearnedPool, 7);
 }
 
+TEST(TextHTMIntegration, PredictsCarriedSuffixBeforeTheFirstWord) {
+  // The references are already distinct here. In both shuffles the
+  // original distal rule missed every soup cue despite full recognition.
+  run_sentence_trials("sentence_capacity_short_suffix.txt",
+                      {{4, 20, 123, true, 101}, {4, 60, 123, true, 73}}, SentenceCheck::LearnedPool, 7);
+}
+
 TEST(TextHTMIntegration, DISABLED_DisjointSuffixControls) {
   // Isolate the new proximal update while retaining repeat-context segments.
   // Then disable all pooling and use the same two orders.

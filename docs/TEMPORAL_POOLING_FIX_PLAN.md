@@ -3,7 +3,150 @@
 Baseline: chat_htm `dcbd2eb`, htm_flow `b1f8e4f`, branch
 `experiment/short-sentence-capacity`.
 
-## Collision and retention results, 30 December 2026
+## Carried cells and missing forecasts, 30 December 2026
+
+**The layer can now learn the cue when a correctly predicted cell stays
+active for a second input without a fresh prediction.** This fixes the
+late soup misses in shuffle 73 and the milk ties in shuffle 17 in the
+short-suffix test. A separate failure remains early in training.
+
+### Why the old check blocked learning
+
+Consider “town and finds soup”. The target cell was predicted at “and”,
+won at “finds” and remained active at “soup”. Previously a distal write
+at “soup” required a new prediction made at “finds”. Sequence memory
+carried the active cell forward without making that prediction.
+The pooler therefore had no opportunity to associate that cell with
+“town”. In shuffle 73 this happened on all 26 passes from 35 through
+60, even though most of the affected cells had ample space.
+
+The change uses the prediction immediately before the first win as
+evidence for a single distal update. The same cell must be active and
+learning on both steps, without a burst. Its column must be absent two
+steps back. A different, newly winning column must also have a correct
+prediction for the second input. The earlier cue must have enough
+distinct learning targets. The rule uses the existing slot allocation
+and protection checks. It gives no proximal credit for the continuation
+and does not mark the cell predictive. See the
+[engine rule](../htm_flow/docs/TEMPORAL_POOLER.md#learning-across-the-first-continuation).
+
+### Matched runs
+
+“Before” uses chat_htm `fa79b14` with htm_flow `d288632`. Each trial
+scores the actual prediction after the place word against the four
+frozen reference pools. The five evaluation passes continue learning.
+The order seeds below change training only. Network seeds remain 123/124
+and the evaluation shuffle uses 43.
+
+| Training shuffle | 20 passes before | 20 passes after | 60 passes before | 60 passes after |
+|---|---:|---:|---:|---:|
+| 42 | 20 | 20 | 20 | 20 |
+| 91 | 19 | 19 | 20 | 20 |
+| 17 | 18 | 20 | 17 | 20 |
+| 73 | 15 | 15 | 15 | 20 |
+| Correct out of 80 | 72 | 74 | 72 | 80 |
+
+Shuffle 101 was checked separately at 20 passes. It rose from 15/20
+to 20/20. This small set of familiar sentences measures recall of
+learned phrases. It cannot establish accuracy on arbitrary text.
+
+### What changed at the cue
+
+The next table counts individual predicted columns across 20 trials
+per run. The last column counts predictions outside both the immediate
+winners and the actual later pool. This is a noise measure for this
+task. It does not capture all possible uses of a prediction.
+
+| Shuffle and passes | Pool hits before | Pool hits after | Outside both, before → after |
+|---|---:|---:|---:|
+| 101, 20 | 35/65 | 65/65 | 56 → 56 |
+| 17, 20 | 33/50 | 48/50 | 83 → 87 |
+| 17, 60 | 32/55 | 55/55 | 61 → 61 |
+| 73, 60 | 50/95 | 90/95 | 73 → 73 |
+| 91, 60 | 40/80 | 80/80 | 79 → 77 |
+
+Requiring every carried winner to have a predicted onset, a majority
+of other predicted winners and no fresh prediction among the carried
+cells recovered soup in shuffle 73 but left shuffle 17 at 18/20 after
+20 passes. Allowing carried cells to learn without any independent
+confirmation recovered all 65 target occurrences in shuffle 101, but
+added four predictions outside both sets. Requiring one independent
+confirmation kept all 65 hits and avoided those four extra predictions.
+
+
+### Regression checks and trade-offs
+
+On the four short shuffles combined, predictions outside the next word
+and the later pool changed from 365 to 369 at 20 passes, and from 278
+to 271 at 60 passes. The 60-pass runs covered 295/300 later pool
+occurrences, up from 182/300. Both runs covered 942/960 immediate winners.
+Perfect ending selection therefore still includes missed and extra
+column predictions.
+
+The shared-place fixture slipped from 34/40 to 33/40. In shuffle 42
+the layer lost one meat forecast. Requiring the entire group at t−2
+to be disjoint from both more recent groups did not restore it. This
+broader restriction was discarded. The original, “soon” and mixed
+fixtures each retained 40/40 at 20 passes. With disjoint learning off,
+all 40 short pools remained empty. With pooling off, all 40 were empty
+again.
+
+### Remaining limits and next investigation
+
+- In shuffle 73 at 20 passes, soup still has no repeated winners.
+  Recognition is 15/20. A distal learning rule cannot predict a
+  reference that has yet to form. The first soup pool appears at
+  pass 34 in the earlier trace.
+- In shuffle 91 at 20 passes, one soup forecast still misses. The
+  next check is to follow both carried cells on the training steps
+  directly before that first scored cue. Compare their actual target
+  cells with the active cue instead of lowering the firing threshold.
+- At 60 passes the four shuffles still miss some individual pool columns
+  and predict some columns outside both sets. Check new, unseen
+  shuffles, equal-density inputs and changes of context midstream
+  before drawing a conclusion about generalisation.
+
+I tried allowing the backward proximal update when the preceding input
+was denser and more than two thirds of its potential active bits were
+connected. This restored soup in order 73 at 20 passes, but order 17
+fell from 20 to 15. Corn and meat tied in all five corn trials. An even
+looser half-density rule traded the five soup misses for five corn misses
+in order 73. The number of target hits alone would hide this failure.
+A third variant allowed a deficit of less than one connected
+bit per preceding column, still requiring a denser preceding input.
+It scored 20/20 in shuffles 42, 73, 91 and 101. In shuffle 17, soup
+and corn both became {74, 76}. Even with 55/55 target hits, only
+10/20 endings were distinguishable. The original comparison stays
+in place. Next, track which extra proximal updates caused that collision
+before considering another change to the input criterion.
+
+### Reproduce this change
+
+All 48 enabled application tests and 39 selected engine tests passed
+in groups. The mixed-length, shared-place and disjoint-input control
+diagnostics passed their assertions. The separate 20-pass shuffle 73
+probe still failed the full-recognition check. These runs used GCC
+Release builds and one Taskflow worker per process.
+
+Build the engine and application together. The new unit test
+`FirstContinuationLearnsOnlyFromConfirmedTransition` replays the cue
+against actual learned segments. It checks the positive case and nine
+controls, including a changed cell, a burst on either step, absence
+of independent confirmation and sequence-owned slots. The positive
+case fails on the previous engine. The integration regression requires
+at least 4/5 for each ending in shuffles 101 (20 passes) and 73 (60).
+
+```sh
+./build/chat_htm_tests --gtest_filter='*PredictsCarriedSuffix*:*RetainsShortSuffixForecast*:*LearnsDisjointSuffix*'
+./build/chat_htm_tests --gtest_also_run_disabled_tests \
+  --gtest_filter='*ShortSuffixSupportDiagnosis:*DisjointGeneralisationDiagnosis'
+```
+
+The second command includes the known order 73 recognition failure.
+Earlier results and planned experiments below are historical.
+
+
+## Earlier collision and retention results, 30 December 2026
 
 **The two failures have different causes.** In one shuffle the layer
 failed to form distinct references. In another, both learning systems

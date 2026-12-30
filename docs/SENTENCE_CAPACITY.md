@@ -2,17 +2,19 @@
 
 ## Current experimental results
 
-For “and finds …”, direct Layer 1 predictions across shuffles 42,
-91, 17 and 73 improved from **53/80 to 72/80** after 20 passes and
-from **47/80 to 72/80** after 60. In shuffle 17, a single returning
-column had prevented distinct soup and corn pools from forming.
-In shuffle 91, sequence memory and pooling both replaced useful segments.
-After the changes, that shuffle scored 19/20 at 20 passes (down one)
-and 20/20 at 60 passes (up eight).
+For “and finds …”, Layer 1 predicted the ending before “and” on
+**74/80** trials after 20 training passes and **80/80** after 60.
+The preceding local version scored 72/80 at both lengths. The test
+uses four familiar sentences, four training shuffles and five scoring
+passes per shuffle. It continues learning during scoring.
 
-Shuffle 73 still misses every soup prediction, even after the soup
-pool forms. Shuffle 17 still misses milk. See the
-[trace, controls and next experiments](TEMPORAL_POOLING_FIX_PLAN.md).
+A correctly predicted cell that stays active for one more input can
+now learn the earlier cue when another predicted winner confirms the
+transition. This recovered the five late soup misses in shuffle 73
+and the three late milk misses in shuffle 17. At 20 passes shuffle 73
+still lacks a soup pool and shuffle 91 misses one soup forecast.
+The shared-place fixture fell from 34/40 to 33/40. See the
+[measurements, controls and next tests](TEMPORAL_POOLING_FIX_PLAN.md).
 The sections below describe the original branch unless marked otherwise.
 
 ## Baseline at dcbd2eb
@@ -288,7 +290,7 @@ cmake --build build --target chat_htm_tests
   --gtest_filter='*LearnsDisjointSuffix*:*DisjointSuffixControls:*InterleavedSuffixDiagnosis'
 
 # Distinct references and retention after extended training.
-./build/chat_htm_tests --gtest_filter='*SeparatesShortSuffixPools*:*RetainsShortSuffixForecast*'
+./build/chat_htm_tests --gtest_filter='*SeparatesShortSuffixPools*:*RetainsShortSuffixForecast*:*PredictsCarriedSuffix*'
 ./build/chat_htm_tests --gtest_also_run_disabled_tests \
   --gtest_filter='*ShortSuffixSupportDiagnosis'
 
