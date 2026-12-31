@@ -19,9 +19,11 @@ The gate, fixed before any score was seen:
   5. KEEP also needs no loss on any one shape, size, length, network or training
      length. Here a loss is over 2 points with a 99% interval that excludes zero.
 
-The screen is a fixed part of the gate that runs first. It can only reject.
-It rejects a change if one of the four scores is worse overall and the 99%
-interval excludes zero. A later `run` without --screen adds the other runs.
+The screen is a fixed part of the gate. It decides on one change at a time.
+  KEEP       one of the four scores is better and none is worse (95% interval).
+  TOO CLOSE  one is better, and one is worse at 95% but not at 99%. Run the gate.
+  REJECT     everything else.
+The full gate checks all kept changes together. It reuses the screen runs.
 """
 import argparse
 import collections
@@ -285,6 +287,8 @@ def compare(a):
         sys.exit(f"the logs hold different runs: {len(before.keys() ^ after.keys())} are in only one")
     if {r["data"] for r in before.values()} != {r["data"] for r in after.values()}:
         sys.exit("the logs use different sentences")
+    if not before:
+        sys.exit("no runs to compare")
     print("All values are in percentage points. A positive change is better for every score.\n")
     print("| Score | Before | After | Change | 95% interval | Result |\n|---|---:|---:|---:|---:|---|")
     gains, losses, clear = [], [], []
@@ -301,7 +305,8 @@ def compare(a):
               f"{100 * estimate(cells(after, field))[0]:.1f} | {100 * sign * mean:+.1f} | "
               f"{100 * low:+.1f} to {100 * high:+.1f} | {verdict} |")
     if a.screen:
-        print(f"\n{len(before)} runs. {'REJECT' if clear else 'PASS'}. Clear losses: {', '.join(clear) or 'none'}.")
+        result = "REJECT" if clear or not gains else "TOO CLOSE" if losses else "KEEP"
+        print(f"\n{len(before)} runs. {result}. Gains: {', '.join(gains) or 'none'}. Losses: {', '.join(losses) or 'none'}.")
         return
     print("\n| Slice | " + " | ".join(GATE) + " |\n|---|" + "---:|" * len(GATE))
     changes = {m: cells(after, field, before) for m, (field, _) in GATE.items()}

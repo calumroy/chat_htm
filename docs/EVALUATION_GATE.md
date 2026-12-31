@@ -53,9 +53,15 @@ It was chosen from the data layout and the run cost, before any changed engine w
 - On the base network it covers 8 short, 8 long and 16 short sentences, in four shapes.
 - With twice the columns and twice the cells it covers 8 short sentences.
 
-The screen can only reject a change. It never keeps one.
-It rejects if one of the four scores gets worse overall. The 99% interval must exclude zero.
-A change that passes gets the full gate. The full gate reuses the screen runs.
+The screen decides on one change at a time.
+
+| Result | Rule |
+|---|---|
+| KEEP | One of the four scores is better and none is worse. The 95% interval must exclude zero. |
+| TOO CLOSE | One score is better, and one is worse at 95% but not at 99%. Run the full gate. |
+| REJECT | Everything else, including no clear change. |
+
+The full gate runs once on all kept changes together. It reuses the screen runs.
 
 ## Baseline for `main`
 
