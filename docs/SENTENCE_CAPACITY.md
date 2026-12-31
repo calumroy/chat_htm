@@ -1,6 +1,10 @@
 # What the sentence tests measure
 
-Read the [current results and failure traces](TEMPORAL_POOLING_INVESTIGATION.md)
+The linked results describe the earlier engine at `bf87bab`. The replacement
+uses observed persistence and a different text profile. The sentence scores
+have not been remeasured.
+
+Read the [previous results and failure traces](TEMPORAL_POOLING_INVESTIGATION.md)
 and the [remaining work and constitution review](TEMPORAL_POOLING_FIX_PLAN.md).
 The tests measure recall of familiar alternatives. They do not establish
 general language prediction or a maximum number of sentences the network can learn.
@@ -61,8 +65,7 @@ There is no precision threshold. Some diagnostics only report forecast scores.
 
 ## Controls and other tests
 
-- Run the same inputs with pooling disabled and with backward learning
-  disabled. The fixed spatial control has zero proximal learning and sees
+- Run the same inputs with pooling disabled and enabled. The fixed spatial control has zero proximal learning and sees
   the same lower-layer outputs. It answers a different question about
   incidental overlap from inhibition.
 - The three-animal tests check shorter sequences and transitions in both
@@ -89,7 +92,7 @@ cmake --build build --target chat_htm_tests
 
 The enabled `RetainsShortSuffixCuesAfter120Passes` runs order 5.
 The following diagnostic retains the same strict assertions for order 31
-and currently **fails**. Both runs compare cue masks on passes 60 and 120.
+and failed on the earlier engine. Both runs compare cue masks on passes 60 and 120.
 Ending IDs 0 to 3 correspond to milk, soup, meat and corn in file order.
 
 ```bash

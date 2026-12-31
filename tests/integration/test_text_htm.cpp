@@ -1143,7 +1143,7 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
   for (int hits : correct) std::cout << " " << hits;
   std::cout << '\n';
   EXPECT_EQ(recognised_first, trials);
-  if (check == SentenceCheck::EmptyPoolControl) {
+  if (check == SentenceCheck::EmptyPoolControl && !trial.pooling) {
     // Only this negative control expects an empty reference and no hits.
     EXPECT_EQ(identical_winners, suffix_steps);
     EXPECT_EQ(empty_pools, trials);
@@ -1172,7 +1172,6 @@ void run_sentence_trials(const std::string& filename, const std::vector<Trial>& 
   std::vector<std::string> final_words;
   const bool direct = check == SentenceCheck::Direct || check == SentenceCheck::DirectAccuracy ||
                       check == SentenceCheck::LearnedPool || check == SentenceCheck::EmptyPoolControl;
-  if (check == SentenceCheck::EmptyPoolControl) cfg.layers[1].temp_learn_disjoint_inputs = false;
   std::vector<int> lengths;
   int length = 0;
   for (std::string line; std::getline(file, line); ) {
@@ -1609,8 +1608,7 @@ TEST(TextHTMIntegration, PredictsCarriedSuffixBeforeTheFirstWord) {
 }
 
 TEST(TextHTMIntegration, DISABLED_DisjointSuffixControls) {
-  // Isolate the new proximal update while retaining repeat-context segments.
-  // Then disable all pooling and use the same two orders.
+  // Compare pooling on and off with identical input orders.
   run_sentence_trials("sentence_capacity_short_suffix.txt",
                       {{4, 20, 123}, {4, 20, 123, true, 91},
                        {4, 20, 123, false}, {4, 20, 123, false, 91}}, SentenceCheck::EmptyPoolControl, 7);

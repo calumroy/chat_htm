@@ -1,4 +1,7 @@
 # Two-Layer Word-Row Text HTM Configuration
+# Layer 0: word-row sensory layer (same as word_rows_text.yaml).
+# Layer 1: abstraction layer with global receptive fields and aggressive
+#           temporal pooling to build stable word-sequence representations.
 
 text:
   mode: word_rows
@@ -39,16 +42,14 @@ layers:
       use_learning_context: true
       unique_sequence_targets: true
       cells_per_column: 3
-      # Keep 36 synapses per cell. Four shorter segments can learn four contexts.
-      max_segments_per_cell: 4
-      max_synapses_per_segment: 9
+      max_segments_per_cell: 3
+      max_synapses_per_segment: 12
       min_num_syn_threshold: 2
       new_syn_permanence: 0.3
       connect_permanence: 0.2
-      # Three-letter words supply three distinct targets. The test is strictly >.
-      activation_threshold: 2
+      activation_threshold: 2  # Match the minimum support for sequence learning in this sparse layer.
       permanence_inc: 0.08
-      permanence_dec: 0.005
+      permanence_dec: 0.04
     temporal_pooling:
       enabled: false
 
@@ -83,22 +84,18 @@ layers:
       use_learning_context: true
       unique_sequence_targets: true
       cells_per_column: 4
-      # Keep 120 synapses per cell. More slots leave room for pooling
-      # alongside sequence memory. A segment still needs nine distinct hits.
-      max_segments_per_cell: 12
-      max_synapses_per_segment: 10
-      min_num_syn_threshold: 8
-      new_syn_permanence: 0.3
+      max_segments_per_cell: 6
+      max_synapses_per_segment: 20
+      min_num_syn_threshold: 3
+      new_syn_permanence: 0.1
       connect_permanence: 0.2
-      activation_threshold: 8
+      activation_threshold: 6
       permanence_inc: 0.06
       permanence_dec: 0.04
     temporal_pooling:
       enabled: true
-      use_repeat_context: true
-      learn_disjoint_inputs: true
       spatial_permanence_inc: 0.12
       active_predict_proximal_scale: 0.25
-      prev_predict_proximal_scale: 0.1
+      prev_predict_proximal_scale: 0.5
       sequence_permanence_inc: 0.21
       sequence_permanence_dec: 0.002
