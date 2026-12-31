@@ -44,6 +44,19 @@ The rule was committed in `d1ff1fa`, before any two engines were compared.
 5. Reject it if any of these four scores gets worse overall. The 95% interval must exclude zero.
 6. Reject it if any one shape, size, length, network or training length loses more than 2 points. The 99% interval must exclude zero.
 
+## Fast screen
+
+The screen is a fixed part of the gate. It trains 60 networks in about 5 minutes.
+It was chosen from the data layout and the run cost, before any changed engine was scored on it.
+
+- It uses one seed per file.
+- On the base network it covers 8 short, 8 long and 16 short sentences, in four shapes.
+- With twice the columns and twice the cells it covers 8 short sentences.
+
+The screen can only reject a change. It never keeps one.
+It rejects if one of the four scores gets worse overall. The 99% interval must exclude zero.
+A change that passes gets the full gate. The full gate reuses the screen runs.
+
 ## Baseline for `main`
 
 Chat commit `a2167be`, engine commit `c90a49e`. All values are percent.
@@ -86,10 +99,22 @@ It found none, in either direction.
 
 A positive change is better for every score.
 
+The screen failed the same check in one direction. It rejected `main` against `main` on burst, by 1.2 points.
+The false results were then counted. The two `main` logs were swapped at random, run by run, many times.
+There is no real change in this test, so each result below is false.
+
+| Result | Rate |
+|---|---:|
+| Screen rejects | 0.8% of 1000 |
+| Gate shows a gain | 5.7% of 300 |
+| Gate shows an overall loss | 5.7% of 300 |
+| Gate shows a loss on one slice | 5.0% of 300 |
+
+These rates are close to the design values, so the rule did not change. The failed check was a chance result.
+
 ## Limits
 
-- This is one noise check. It does not measure how often the gate gives a false result.
-- Four scores can each show a false gain. Estimate: up to 10% of changes with no effect could show one.
+- The false result rates assume that runs with different seeds are independent.
 - One slice can move by 3 points from the seed alone. Do not draw conclusions from one slice without its interval.
 - The largest network has twice the columns or cells of the base network. Larger networks are not tested.
 
@@ -107,6 +132,8 @@ Score an engine. Run the same command again to resume a stopped run.
 ```bash
 python3 tools/diagnostics/sweep.py run --engine build/stream_eval --config configs/word_rows_2layer_text.yaml --log new.tsv
 ```
+
+Add `--screen` to `run` and `compare` to use only the fast screen.
 
 Compare it with `main`. The last line says KEEP or REJECT.
 

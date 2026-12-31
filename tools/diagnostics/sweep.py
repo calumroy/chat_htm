@@ -2,9 +2,9 @@
 """Score engines on new sentences, then decide whether a change helps in general.
 
   sweep.py run     --engine BINARY --config BASE.yaml --log NAME.tsv [--set gate|final|fixtures]
-                   [--seeds 123,7,2026] [--jobs 4]
+                   [--screen] [--seeds 123,7,2026] [--jobs 4]
   sweep.py report  A.tsv [B.tsv ...]
-  sweep.py compare BEFORE.tsv AFTER.tsv
+  sweep.py compare BEFORE.tsv AFTER.tsv [--screen]
 
 `run` skips runs that are already in the log, so it can be resumed. Each run
 is pinned to one core. One worker then does all the work and results repeat.
@@ -18,6 +18,10 @@ The gate, fixed before any score was seen:
      interval excludes zero, and no overall loss whose 95% interval does.
   5. KEEP also needs no loss on any one shape, size, length, network or training
      length. Here a loss is over 2 points with a 99% interval that excludes zero.
+
+The screen is a fixed part of the gate that runs first. It can only reject.
+It rejects a change if one of the four scores is worse overall and the 99%
+interval excludes zero. A later `run` without --screen adds the other runs.
 """
 import argparse
 import collections
@@ -75,6 +79,16 @@ def grid(names, seeds):
                     yield name, network, 20, *pick(s)
 
 
+def screened(file, network, passes, seed_index):
+    """One seed per file, on 8 short, 8 long and 16 short sentences, plus two larger networks."""
+    shape, n, length, d = parts(file)
+    if shape == "framed" or passes != 20 or seed_index != d % 3:
+        return False
+    short = length <= 12
+    return (network == "base" and ((n == 8 and length <= 28) or (n == 16 and short))
+            or network in ("wide", "cells") and n == 8 and short)
+
+
 def cue(name):
     """A crossed sentence is cued up to and including its own place word."""
     if not name.startswith("crossed"):
@@ -96,7 +110,7 @@ def run(a):
     else:
         files = {f: "".join(" ".join(s) + "\n" for s in lines)
                  for f, lines in make_heldout.sentence_files(a.set).items()}
-        jobs = list(grid(files, seeds))
+        jobs = [j for j in grid(files, seeds) if not a.screen or screened(*j[:3], seeds.index(j[3]))]
         cues = {f: cue(f) for f in files}
     for f, text in files.items():
         (work / f"{f}.txt").write_text(text)
@@ -263,13 +277,17 @@ def report(a):
 
 def compare(a):
     before, after = load(a.before), load(a.after)
+    if a.screen:
+        seeds = [123, 7, 2026]
+        before, after = ({k: v for k, v in rows.items() if screened(k[0], k[1], int(k[2]), seeds.index(int(k[3])))}
+                         for rows in (before, after))
     if before.keys() != after.keys():
         sys.exit(f"the logs hold different runs: {len(before.keys() ^ after.keys())} are in only one")
     if {r["data"] for r in before.values()} != {r["data"] for r in after.values()}:
         sys.exit("the logs use different sentences")
     print("All values are in percentage points. A positive change is better for every score.\n")
     print("| Score | Before | After | Change | 95% interval | Result |\n|---|---:|---:|---:|---:|---|")
-    gains, losses = [], []
+    gains, losses, clear = [], [], []
     for metric, (field, sign) in (GATE | OTHER).items():
         mean, error, freedom = estimate(cells(after, field, before))
         margin = t_limit(0.95, freedom) * error
@@ -278,9 +296,13 @@ def compare(a):
         if metric in GATE:
             gains += [metric] if low > 0 else []
             losses += [f"{metric} overall"] if high < 0 else []
+            clear += [metric] if sign * mean + t_limit(0.99, freedom) * error < 0 else []
         print(f"| {metric}{'' if metric in GATE else ' (report only)'} | {100 * estimate(cells(before, field))[0]:.1f} | "
               f"{100 * estimate(cells(after, field))[0]:.1f} | {100 * sign * mean:+.1f} | "
               f"{100 * low:+.1f} to {100 * high:+.1f} | {verdict} |")
+    if a.screen:
+        print(f"\n{len(before)} runs. {'REJECT' if clear else 'PASS'}. Clear losses: {', '.join(clear) or 'none'}.")
+        return
     print("\n| Slice | " + " | ".join(GATE) + " |\n|---|" + "---:|" * len(GATE))
     changes = {m: cells(after, field, before) for m, (field, _) in GATE.items()}
     for level, keys in levels(changes["burst"]).items():
@@ -303,6 +325,7 @@ def main():
     r.add_argument("--config", type=Path, required=True)
     r.add_argument("--log", type=Path, required=True)
     r.add_argument("--set", choices=("gate", "final", "fixtures"), default="gate")
+    r.add_argument("--screen", action="store_true", help="only the fast part of the gate")
     r.add_argument("--seeds", default="123,7,2026")
     r.add_argument("--jobs", type=int, default=os.cpu_count())
     r.add_argument("--env", action="append", default=[], help="NAME=VALUE for the engine")
@@ -313,6 +336,7 @@ def main():
     c = sub.add_parser("compare")
     c.add_argument("before")
     c.add_argument("after")
+    c.add_argument("--screen", action="store_true", help="compare only the fast part of the gate")
     c.set_defaults(call=compare)
     a = p.parse_args()
     a.call(a)
