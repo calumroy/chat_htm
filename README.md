@@ -90,7 +90,8 @@ cd build && ctest --output-on-failure
 
 [Sentence tests](docs/SENTENCE_CAPACITY.md) ·
 [Temporal pooling results](docs/TEMPORAL_POOLING_INVESTIGATION.md) ·
-[Constitution review and next work](docs/TEMPORAL_POOLING_FIX_PLAN.md)
+[Constitution review and next work](docs/TEMPORAL_POOLING_FIX_PLAN.md) ·
+[Context loss and generalisation](docs/CONTEXT_LOSS_AND_GENERALISATION.md)
 
 ## GUI Debugger
 
