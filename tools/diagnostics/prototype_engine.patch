@@ -1,0 +1,169 @@
+diff -ruN a/include/htm_flow/sequence_pooler/active_cells.hpp b/include/htm_flow/sequence_pooler/active_cells.hpp
+--- a/include/htm_flow/sequence_pooler/active_cells.hpp	2026-12-31 09:49:38.073287995 +0000
++++ b/include/htm_flow/sequence_pooler/active_cells.hpp	2026-12-31 09:49:38.077288017 +0000
+@@ -212,6 +212,11 @@
+   /// True if the given cell was marked as a learning cell at @p time_step.
+   bool check_cell_learn(int col, int cell, int time_step) const;
+ 
++  // Prototype: time of the last pooling write per slot, set by the layer.
++  const std::vector<int>* pooling_writes_ = nullptr;
++ public:
++  void set_pooling_writes(const std::vector<int>* w) { pooling_writes_ = w; }
++ private:
+   bool in_context(int col, int cell, int t) const {
+     const int first = idx_cell_time(col, cell, 0);
+     return previous_context_[first] == t || previous_context_[first + 1] == t;
+diff -ruN a/include/htm_flow/temporal_pooler/temporal_pooler.hpp b/include/htm_flow/temporal_pooler/temporal_pooler.hpp
+--- a/include/htm_flow/temporal_pooler/temporal_pooler.hpp	2026-12-31 09:49:38.073287995 +0000
++++ b/include/htm_flow/temporal_pooler/temporal_pooler.hpp	2026-12-31 09:49:38.077288017 +0000
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <atomic>
+ #include <cstdint>
+ #include <unordered_set>
+ #include <utility>
+@@ -268,7 +269,8 @@
+     cfg_.seq_permanence_dec = seq_permanence_dec;
+   }
+ 
+-  // GUI diagnostic only. This value does not affect learning.
++  const std::vector<int>& writes() const { return last_distal_update_time_; }
++  long blocked_ = 0, attempts_ = 0;
+   int last_distal_update_time(int col, int cell, int segment) const;
+ 
+ private:
+@@ -376,6 +378,7 @@
+   // keeping the steady-state cost closer to O(#recent learning events).
+   std::vector<std::tuple<int, int, int>> learn_entry_log_;
+ 
++  std::atomic<long> tries_{0}, stops_{0};
+   mutable tf::Executor executor_;
+ };
+ 
+diff -ruN a/src/htm_layer.cpp b/src/htm_layer.cpp
+--- a/src/htm_layer.cpp	2026-12-31 09:49:38.069287973 +0000
++++ b/src/htm_layer.cpp	2026-12-31 09:49:38.069287973 +0000
+@@ -141,6 +141,7 @@
+       static_cast<std::size_t>(num_columns_) * static_cast<std::size_t>(cfg_.cells_per_column) *
+       static_cast<std::size_t>(cfg_.max_segments_per_cell) * static_cast<std::size_t>(cfg_.max_synapses_per_segment);
+   distal_synapses_.resize(distal_syn_count);
++  if (cfg_.temp_enabled) active_cells_calc_.set_pooling_writes(&temporal_pool_calc_.writes());
+   if (cfg_.unique_sequence_targets) return;
+ 
+   std::uniform_int_distribution<int> col_dis(0, num_columns_ - 1);
+diff -ruN a/src/sequence_pooler/active_cells/active_cells.cpp b/src/sequence_pooler/active_cells/active_cells.cpp
+--- a/src/sequence_pooler/active_cells/active_cells.cpp	2026-12-31 09:49:38.069287973 +0000
++++ b/src/sequence_pooler/active_cells/active_cells.cpp	2026-12-31 09:49:38.069287973 +0000
+@@ -6,7 +6,11 @@
+ #include <tuple>
+ #include <taskflow/algorithm/for_each.hpp>
+ 
++#include <cstdlib>
+ namespace sequence_pooler {
++static const bool kLru = std::getenv("X_LRU") != nullptr;
++static const bool kBurstMatch = std::getenv("X_BURSTMATCH") != nullptr;
++
+ 
+ bool ActiveCellsCalculator::check_cell_predicting(const std::vector<int>& predict_cells_time,
+                                                   int col,
+@@ -421,6 +425,19 @@
+   // A missing sequence timestamp says nothing about pooling activity.
+   // If the selected slot has fired for pooling, compare the last use of
+   // both kinds of segments within this cell. Empty slots still win first.
++  if (kLru) {
++    const int b = idx_cell_seg(origin_col, cell_least_used_seg, 0);
++    const auto use = [&](int seg) {
++      if (slot_empty(distal_synapses, b + seg)) return -1;
++      return std::max({learn_segs_time_[b + seg], active_segs_time[b + seg],
++                       pooling_writes_ ? (*pooling_writes_)[b + seg] : -1});
++    };
++    seg_least_used = 0;
++    for (int seg = 1; seg < cfg_.max_segments_per_cell; ++seg) {
++      if (use(seg) < use(seg_least_used)) seg_least_used = seg;
++    }
++    return {cell_least_used_seg, seg_least_used, false};
++  }
+   const int base = idx_cell_seg(origin_col, cell_least_used_seg, 0);
+   const int candidate = base + seg_least_used;
+   if (cfg_.unique_sequence_targets && learn_segs_time_[candidate] < 0 &&
+@@ -615,7 +632,7 @@
+   // Save the previous timestep's learning cells list (used by new_random_prev_learn_synapses
+   // to create new synapses connected to cells that were in the learn state one timestep ago).
+   // Take a snapshot before parallel tasks write this step's cell timestamps.
+-  previous_context_ = cfg_.use_learning_context ? learn_cells_time_ : active_cells_time_;
++  previous_context_ = cfg_.use_learning_context && !kBurstMatch ? learn_cells_time_ : active_cells_time_;
+   prev_learn_cells_list_ = current_learn_cells_list_;
+   current_active_cells_list_.clear();
+   current_learn_cells_list_.clear();
+diff -ruN a/src/temporal_pooler/temporal_pooler.cpp b/src/temporal_pooler/temporal_pooler.cpp
+--- a/src/temporal_pooler/temporal_pooler.cpp	2026-12-31 09:49:38.069287973 +0000
++++ b/src/temporal_pooler/temporal_pooler.cpp	2026-12-31 09:49:38.069287973 +0000
+@@ -9,7 +9,13 @@
+ 
+ #include <taskflow/algorithm/for_each.hpp>
+ 
++#include <atomic>
++#include <cstdlib>
++#include <cstdio>
+ namespace temporal_pooler {
++static const bool kLru = std::getenv("X_LRU") != nullptr;
++static const bool kCount = std::getenv("X_COUNT") != nullptr;
++
+ 
+ using sequence_pooler::DistalSynapse;
+ using sequence_pooler::idx_distal_synapse;
+@@ -512,6 +518,9 @@
+     const std::vector<int>& learn_segs_time,
+     int origin_col, int origin_cell, bool consecutive) const {
+   const int base = idx_cell_seg(origin_col, origin_cell, 0);
++  const auto use = [&](int seg) {
++    return kLru ? std::max(active_segs_time[base + seg], last_distal_update_time_[base + seg]) : active_segs_time[base + seg];
++  };
+   int oldest = -1;
+   int last_empty = -1;
+   int best_seg = -1;
+@@ -520,13 +529,13 @@
+     // A sequence segment can be learning a transition before it first fires.
+     // Its last activation alone cannot tell us whether the slot is free.
+     if (!learn_segs_time.empty() && learn_segs_time[base + seg] >= 0) continue;
+-    if (oldest < 0 || active_segs_time[base + seg] < active_segs_time[base + oldest]) {
++    if (oldest < 0 || use(seg) < use(oldest)) {
+       oldest = seg;
+     }
+     // Ordinary writes break never-fired ties at the first slot. Put
+     // consecutive wins at the other end so their cue can survive an
+     // unrelated write before it has had a chance to fire.
+-    if (cfg_.learn_disjoint_inputs && consecutive && active_segs_time[base + seg] < 0) {
++    if (!kLru && cfg_.learn_disjoint_inputs && consecutive && active_segs_time[base + seg] < 0) {
+       const auto first = distal_synapses.begin() +
+           static_cast<std::size_t>(base + seg) * cfg_.max_synapses_per_segment;
+       if (std::none_of(first, first + cfg_.max_synapses_per_segment,
+@@ -765,7 +774,8 @@
+       const auto [best_seg, matched] = select_pooling_segment(
+           distal_synapses, prev2_set, active_segs_time, learn_segs_time, col, cell, gap == 1);
+       if (best_seg < 0) return;
+-      if (cfg_.use_repeat_context && !matched) {
++      if (kCount && !matched) ++tries_;
++      if (!kLru && cfg_.use_repeat_context && !matched) {
+         // A fired segment with enough reinforced targets can still
+         // predict a different context. Skip this unrelated replacement.
+         const int index = idx_cell_seg(col, cell, best_seg);
+@@ -774,7 +784,7 @@
+               static_cast<std::size_t>(index) * cfg_.max_synapses_per_segment;
+           const auto reinforced = std::count_if(first, first + cfg_.max_synapses_per_segment,
+               [&](const DistalSynapse& s) { return s.perm > cfg_.new_syn_permanence; });
+-          if (reinforced > cfg_.min_num_syn_threshold) return;
++          if (reinforced > cfg_.min_num_syn_threshold) { if (kCount) ++stops_; return; }
+         }
+       }
+       if (matched) {
+@@ -836,6 +846,7 @@
+   }).name("temporal_pooler_update_distal_for_each_cell");
+ 
+   executor_.run(taskflow).wait();
++  if (kCount && time_step % 200 == 0) std::fprintf(stderr, "t %d new contexts offered %ld blocked %ld\n", time_step, tries_.load(), stops_.load());
+ 
+   // Evidence for this step expires immediately. Retention history
+   // lasts for one uninterrupted run of pooling updates.
