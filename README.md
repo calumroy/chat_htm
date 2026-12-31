@@ -87,7 +87,7 @@ You can create your own configs to experiment with different network sizes, numb
 cd build && ctest --output-on-failure
 ```
 
-To test if a change helps learning on new sentences, see [docs/EVALUATION_GATE.md](docs/EVALUATION_GATE.md).
+To test if a change helps learning on new sentences, see [docs/EVALUATION_GATE.md](docs/EVALUATION_GATE.md). The results so far are in [docs/GATE_RESULTS.md](docs/GATE_RESULTS.md).
 
 ## GUI Debugger
 
