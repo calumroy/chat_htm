@@ -3,6 +3,192 @@
 Baseline: chat_htm `dcbd2eb`, htm_flow `b1f8e4f`, branch
 `experiment/short-sentence-capacity`.
 
+## Retaining a predicted pair through unrelated wins, 31 December 2026
+
+**Soup and corn remained distinct at every tested checkpoint up to 120
+passes. Forecasts on the six 60-pass orders improved from 100/120 to
+120/120. Forecasts still degrade between 60 and 120 passes even when
+the layer recognises every ending.**
+
+The comparison starts at chat_htm `ffb6abb` and htm_flow `ef0b97e`.
+The previous trace identified the four “finds” connections that fell
+below 0.300 in shuffle 31. The next question was which evidence was
+available *before* they disconnected.
+
+### What the cells retained
+
+The direct test defines a suffix pool by columns that win at least
+twice. The same column can contain several context cells. I compared
+each learning cell on “finds” with the cell on the ending, then checked
+whether the model had predicted it at the preceding place word.
+
+| Baseline case | Repeated learning cells for soup | Repeated learning cells for corn |
+|---|---|---|
+| Shuffle 5, pass 20 | 72/2, 73/2, 74/3, 76/0 | 72/1, 73/1, 74/3, 76/0 |
+| Shuffle 31, pass 60 | 73/2, 74/2, 76/1 | 73/2, 74/2, 76/1 |
+
+Each entry is a zero-based column/cell pair. In shuffle 5, scoring by
+column discards two differences. The model predicted both distinctive
+soup cells in 5/5 trials and both distinctive corn cells in only 1/5.
+The same counts held after 60 passes. A change to cell scoring alone
+would still leave missing forecasts. In shuffle 31 even the cells of
+the two pools were identical after extended training.
+
+The collision diagnostic now prints predicted and repeated learning
+cell masks when two nonempty frozen references match. For instance,
+`72=4/4` means the cue predicted cell 2 and the suffix repeated it.
+`72=0/2` means no cell fired predictively at the cue and the suffix
+repeated cell 1. Only the existing column scores determine the result.
+
+### Why requiring two correct predictions fails
+
+At step 978 column 72 predicted its cell for “finds”. The cell won
+at 979, then continued on “soup” at 980 without another prediction.
+A trial requiring a fresh prediction for each win left shuffle 31 at
+10/20 after 60 passes. With maintenance alone, allowing a confirmed
+continuation to preserve the earlier input recovered 20/20, with 76/80 later target
+columns predicted and 238/240 immediate winners covered. The burst
+fraction remained 0.0025.
+
+The [maintenance rule](../htm_flow/docs/TEMPORAL_POOLER.md#maintaining-an-earlier-input-during-a-confirmed-continuation)
+requires the same cell to continue learning after a new predicted
+win, an independent predicted winner, no burst and a sufficiently
+large cue. The group at t−2 must be disjoint from the
+two more recent groups. In this column the previous input must be denser, with more
+than half its active bits still connected. Only existing connections
+to the previous input receive credit. This leaves spatial decay, the
+firing threshold and normal growth on new inputs unchanged.
+
+### Where the other collision begins
+
+In shuffle 5 at step 240, columns 72, 73 and 76 already connected
+to four of five bits on “finds”. The remaining bit (501) had
+permanence 0.266, 0.286 and 0.286 respectively after spatial learning.
+All three columns received 0.120 of backward credit on “corn”,
+taking that bit above 0.300 in all three columns together. On the next
+presentation the corn pool matched the soup pool.
+
+Preventing backward growth of missing bits when a pool already had a
+repeat fixed shuffle 5 but broke shuffle 73. Restricting that change
+to several simultaneous partial matches, or allowing just the strongest
+candidate to grow, had the same problem. Each of the three alternatives
+scored 20/20 on shuffle 5 and 15/20 on shuffle 73 at both 20 and 60
+passes. All five meat forecasts failed on shuffle 73. These trials
+kept the original scoring requirements.
+
+### Which change preserved both distinctions
+
+The [engine change](https://github.com/calumroy/htm_flow/commit/9bc2b612d2d3ec7dfcf7b44b218c691dea49c9e8)
+marks a column after it maintains a confirmed pair. A gap clears the mark.
+When a pair already shares a column and at least two previously marked
+columns are predicted new winners with a partial majority match, the
+pooler restricts backward learning on well-connected marked columns to
+existing connections. Other columns can still grow. See the
+[exact conditions](../htm_flow/docs/TEMPORAL_POOLER.md#preventing-several-columns-from-learning-the-same-missing-bit).
+
+At step 240 in shuffle 5, columns 73 and 76 qualified together. The
+new rule kept the extra bit disconnected on those columns. At pass 20,
+soup repeated {72, 73, 74, 76} and corn repeated {72, 74}. In shuffle
+73 the early partial matches lacked the same history. Limiting growth
+on *every* marked column without requiring two candidates cost all five
+meat forecasts again. Neither condition worked on its own.
+
+### Results with unchanged scoring
+
+Each run starts from scratch. Reference pools are frozen at the end of
+training and scoring covers five additional passes with learning enabled.
+The suite still requires a unique winning reference, at least 4/5 correct
+for each ending, pooling advantage, at least 90% next-word winner recall
+and at most 10% bursts. The three versions below use identical streams
+and network seeds 123/124.
+
+| Short suffix, training shuffles | Previous engine | Maintain only | Maintain and limit growth |
+|---|---:|---:|---:|
+| 20 passes, 42, 91, 17, 73, 5, 31, 59, 83 | 150/160 | 150/160 | 160/160 |
+| 60 passes, 42, 91, 17, 73, 5, 31 | 100/120 | 110/120 | 120/120 |
+
+The additional 20-pass checks on shuffles 29 and 67, and shuffles
+42 and 91 with seeds 124/125, totalled 80/80 both before and after.
+The original, longer and mixed suffixes each kept 40/40. Shared place
+remained at 33/40. These are repeated examples of four familiar
+sentences, so the scores do not measure general language prediction.
+
+Correct ending selection conceals changes in the pools themselves.
+The following counts use the same eight and six training orders as
+above. “Outside” counts predicted columns outside both the next
+word and the actual later pool.
+
+| Training | Later pool hits before → after | Next word hits before → after | Outside before → after |
+|---|---|---|---|
+| 20 passes | 551/575 → 531/540 | 1,891/1,920 → 1,881/1,920 | 676 → 710 |
+| 60 passes | 419/445 → 405/420 | 1,420/1,440 → 1,417/1,440 | 381 → 398 |
+
+### What breaks beyond 60 passes
+
+| Training passes | Forecasts in shuffle 5 | Forecasts in shuffle 31 | Combined recognition |
+|---|---:|---:|---:|
+| 60 | 20/20 | 20/20 | 40/40 |
+| 80 | 20/20 | 16/20 | 40/40 |
+| 100 | 15/20 | 8/20 | 40/40 |
+| 120 | 10/20 | 5/20 | 40/40 |
+
+At 120 passes the previous engine scored 10/40 for prediction and
+20/40 for recognition. The new version scored 15/40 and 40/40.
+Both runs with the new version predicted every immediate winner but
+only 35/70 later pool occurrences each. The suffixes remain distinct.
+Two different failures now prevent the earlier place word from
+predicting them.
+
+1. **Different cue cells in the same columns.** In shuffle 31, “farm”
+   selected the same 12 columns at passes 60 and 120. Only four learning
+   cells stayed the same. The original pooling segments at column 74
+   (cell 2, segment 9) and column 76 (cell 1, segment 9) still matched
+   ten targets each when compared with the pass 60 cue. Each matched
+   only three on the pass 120 cue. Nine are required. “Camp” also kept
+   all 12 columns but only four learning cells. A similar change occurred
+   on both words in shuffle 5.
+2. **Sequence memory took both useful slots.** In shuffle 31, “town”
+   retained 11 of 12 cue cells. Sequence learning claimed the segment
+   at column 72, cell 0, segment 9 at step 3803. Cell 1, segment 11
+   still matched ten targets at step 4087. Sequence learning then
+   claimed that slot at 4105. By step 4127 the best remaining pooling
+   match in column 72 had two targets. Cell and segment numbers start at zero.
+
+### Next investigation
+
+- For “farm” and “camp”, trace the first cell changes backwards through
+  “near” and “food”. Compare the winning sequence segments and bursts
+  on either side of the switch. Test whether the new cue can be stored
+  on a separate segment while the old cue remains usable.
+- For “town”, replay sequence allocation at 3803 and 4105. Count the
+  eligible alternatives before changing replacement policy. Check
+  sequence recall as well as pooling, since protecting every fired
+  segment could starve new transitions.
+- Measure how many columns retain a history flag over time and introduce
+  new sentences after training. This tests whether the new restriction
+  blocks useful learning. Track outside predictions alongside accuracy.
+
+### Reproduction
+
+The two new unit tests fail on `ef0b97e` and pass on the updated engine.
+All 50 enabled chat tests and 43 selected engine tests passed in groups.
+The mixed-length, shared-place and disabled-learning diagnostics passed
+their own checks. The build used GCC Release flags, recompiled affected
+sources and one Taskflow worker per test process.
+
+The enabled integration tests include both difficult orders at 20
+and 60 passes. The optional 120-pass test preserves the same accuracy
+requirements and currently fails. The direct tests can be run with
+the commands below after building both repositories.
+
+```sh
+./build/chat_htm_tests --gtest_filter='*OneDistinguishingColumn:*KeepsSimilarShortSuffixPoolsDistinct'
+./build/chat_htm_tests --gtest_also_run_disabled_tests \
+  --gtest_filter='*ExtendedShortSuffixCueDiagnosis'
+./build-engine/htm_flow_tests \
+  --gtest_filter='*ConfirmedContinuationMaintains*:*LimitGrowthOnly*'
+```
+
 ## Forming a missing pool and tracing lost cues, 31 December 2026
 
 Compared with chat_htm `a0b203f` and htm_flow `3a28353`, the short

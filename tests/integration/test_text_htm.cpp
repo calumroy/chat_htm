@@ -856,6 +856,16 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
     if (scoring) segments = connected_segments(top);
     advance();
     for (int col : top.active_column_indices()) ++wins[col];
+    // Only trace a tie between identical, nonempty frozen references.
+    // Cell identity is diagnostic and never changes the column score.
+    const bool collision = scoring && !second[id].empty() &&
+                           std::count(second.begin(), second.end(), second[id]) > 1;
+    std::vector<std::uint64_t> cue, learned, repeated_cells;
+    if (collision) {
+      cue.resize(top.num_columns());
+      learned.resize(top.num_columns());
+      repeated_cells.resize(top.num_columns());
+    }
     std::vector<int> prediction;
     std::vector<int> pooling_support(top.num_columns(), -1), sequence_support(top.num_columns(), -1);
     if (scoring) {
@@ -867,6 +877,7 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
       for (int col = 0; col < top.num_columns(); ++col) {
         const auto& mask = snap.column_cell_masks[col];
         if (mask.predictive) prediction.push_back(col);
+        if (collision) cue[col] = mask.predictive;
         for (int cell = 0; cell < cfg.cells_per_column; ++cell) {
           const auto bit = std::uint64_t{1} << cell;
           if (!(mask.learning & bit)) continue;
@@ -924,6 +935,14 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
     std::vector<int> overlap(top.num_columns()), potential(top.num_columns());
     for (int word = split + 1; word <= lengths[id]; ++word) {
       advance();
+      if (collision) {
+        const auto current = top.snapshot();
+        for (int col : top.active_column_indices()) {
+          const auto cells = current.column_cell_masks[col].learning;
+          repeated_cells[col] |= learned[col] & cells;
+          learned[col] |= cells;
+        }
+      }
       if (scoring) {
         auto current = top.active_column_indices();
         std::sort(current.begin(), current.end());
@@ -974,6 +993,11 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
     if (!scoring) {
       second[id] = actual;
       continue;
+    }
+    if (collision) {
+      std::cout << "Shared reference, ending " << id << " column=predicted/repeated learning cell masks";
+      for (int col : second[id]) std::cout << " " << col << "=" << cue[col] << "/" << repeated_cells[col];
+      std::cout << '\n';
     }
     empty_pools += actual.empty();
     recognised_second += closest_pool(second, actual) == id;
@@ -1507,9 +1531,16 @@ TEST(TextHTMIntegration, LearnsDisjointSuffixBeforeFirstWord) {
 
 TEST(TextHTMIntegration, PredictsShortSuffixWithOneDistinguishingColumn) {
   // In shuffle 31, soup adds a single column to the corn pool.
-  // Before protecting the earlier cue, soup scored only 3/5.
+  // Losing it after pass 25 made both endings impossible to recognise.
   run_sentence_trials("sentence_capacity_short_suffix.txt",
-                      {{4, 20, 123, true, 31}}, SentenceCheck::LearnedPool, 7);
+                      {{4, 20, 123, true, 31}, {4, 60, 123, true, 31}}, SentenceCheck::LearnedPool, 7);
+}
+
+TEST(TextHTMIntegration, KeepsSimilarShortSuffixPoolsDistinct) {
+  // In shuffle 5, three columns used to learn the same missing bit
+  // together, making soup and corn indistinguishable from pass 7.
+  run_sentence_trials("sentence_capacity_short_suffix.txt",
+                      {{4, 20, 123, true, 5}, {4, 60, 123, true, 5}}, SentenceCheck::LearnedPool, 7);
 }
 
 TEST(TextHTMIntegration, SeparatesShortSuffixPoolsAfterIncidentalOverlap) {
@@ -1549,12 +1580,19 @@ TEST(TextHTMIntegration, DISABLED_DisjointGeneralisationDiagnosis) {
 }
 
 TEST(TextHTMIntegration, DISABLED_ShortSuffixCollisionDiagnosis) {
-  // Keep the normal recognition and prediction checks. Shuffle 5 merges
-  // soup and corn early. Shuffle 31 loses its distinguishing column later.
+  // Compare early and late collisions with the same recognition and prediction checks.
   run_sentence_trials("sentence_capacity_short_suffix.txt",
                       {{4, 20, 123, true, 5}, {4, 20, 123, true, 31},
                        {4, 20, 123, true, 59}, {4, 20, 123, true, 83},
                        {4, 60, 123, true, 5}, {4, 60, 123, true, 31}},
+                      SentenceCheck::LearnedPool, 7);
+}
+
+TEST(TextHTMIntegration, DISABLED_ExtendedShortSuffixCueDiagnosis) {
+  // Both pools remain recognisable, but the place cue stops predicting
+  // several endings after extended training. Keep the full accuracy checks.
+  run_sentence_trials("sentence_capacity_short_suffix.txt",
+                      {{4, 120, 123, true, 5}, {4, 120, 123, true, 31}},
                       SentenceCheck::LearnedPool, 7);
 }
 
