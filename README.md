@@ -88,7 +88,9 @@ You can create your own configs to experiment with different network sizes, numb
 cd build && ctest --output-on-failure
 ```
 
-[Sentence capacity experiments and prediction accuracy](docs/SENTENCE_CAPACITY.md)
+[Sentence tests](docs/SENTENCE_CAPACITY.md) ·
+[Temporal pooling results](docs/TEMPORAL_POOLING_INVESTIGATION.md) ·
+[Constitution review and next work](docs/TEMPORAL_POOLING_FIX_PLAN.md)
 
 ## GUI Debugger
 
