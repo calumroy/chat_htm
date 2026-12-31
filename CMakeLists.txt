@@ -11,6 +11,9 @@ option(HTM_FLOW_WITH_GUI "Build with Qt6 GUI debugger support" OFF)
 # Option to build chat_htm tests
 option(CHAT_HTM_BUILD_TESTS "Build chat_htm test suite" ON)
 
+# Option to build the read-only trace and evaluation tools
+option(CHAT_HTM_BUILD_TOOLS "Build diagnostic tools" OFF)
+
 # -----------------------------------------------------------------------------
 # htm_flow submodule (provides htm_flow_core library target)
 # -----------------------------------------------------------------------------
@@ -42,6 +45,17 @@ if(HTM_FLOW_WITH_GUI)
 endif()
 
 target_compile_features(chat_htm PRIVATE cxx_std_17)
+
+# -----------------------------------------------------------------------------
+# Diagnostic tools
+# -----------------------------------------------------------------------------
+if(CHAT_HTM_BUILD_TOOLS)
+  foreach(tool stream_trace stream_eval)
+    add_executable(${tool} tools/diagnostics/${tool}.cpp src/runtime/text_runtime.cpp)
+    target_include_directories(${tool} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(${tool} PRIVATE htm_flow_core)
+  endforeach()
+endif()
 
 # -----------------------------------------------------------------------------
 # Tests
