@@ -3,6 +3,179 @@
 Baseline: chat_htm `dcbd2eb`, htm_flow `b1f8e4f`, branch
 `experiment/short-sentence-capacity`.
 
+## Forming a missing pool and tracing lost cues, 31 December 2026
+
+Compared with chat_htm `a0b203f` and htm_flow `3a28353`, the short
+fixture gained all five soup forecasts in shuffle 73 at 20 training
+passes. The remaining misses have two different causes. A pool can
+be identical to another ending's pool, or a distinct pool can lack a
+prediction from the current cue.
+
+### Why shuffle 73 had no soup pool
+
+At step 280 (pass 7), all twelve soup winners had correct predictions.
+Seven connected to every active input in their receptive fields.
+Yet only 34 of 60 active “finds” inputs were connected on the previous
+winners. The usual rule requires more than 48, the number of potential
+soup inputs across those fields. No column repeated from “finds” to
+“soup”, so the layer could not learn a forecast for that pool.
+
+The [proximal rule](../htm_flow/docs/TEMPORAL_POOLER.md#learning-a-shared-winner-from-disjoint-groups)
+now allows a first shared winner when there are no returns or carryovers,
+the previous input is denser and more than half connected, every current
+learning column was predicted and a majority connect to their entire
+active input. The existing rule still applies once columns repeat.
+The extra credit requires `learn_disjoint_inputs`. The firing threshold,
+inhibition, training stream and scoring are unchanged.
+
+Correct predictions alone were insufficient evidence. At steps 90,
+100 and 110 in shuffle 17 the winners were predicted, but none had
+all current inputs connected. The earlier relaxed comparison allowed
+soup and corn to merge. The new check rejects those updates.
+
+### What the additional shuffles reveal
+
+- **Shuffle 5** shows an actual collapse. At pass 5 soup repeated
+  {72, 73, 74, 76} and corn repeated {74}. On pass 6 soup lost 72.
+  At pass 7 both repeated {72, 73, 74, 76}. The “finds” patterns
+  share four of five inputs. Their fifth bits are 503 for soup and
+  501 for corn. On pass 20 all four columns connect to the four
+  common inputs. They win for both versions of “finds” and both
+  final words, even though the complete final winner sets differ.
+  The scorer saw 77/80 target columns but could distinguish only
+  10/20 endings. Two identical references always tie.
+- **Shuffle 31 at 20 passes on the previous version** preserves the distinction. Soup adds column 72 to
+  corn's {73, 74, 76}. The first two soup forecasts missed 72 and
+  favoured corn. The next three included 72 and were correct.
+
+### Why shuffle 91 missed the first soup cue
+
+Steps 487 and 807 had the same twelve learning cells after “town”.
+At step 490 the layer stored ten of those cells on each of two
+segments. The following writes replaced both before either fired.
+
+| Column | Cell | Segment | Replacement step | Input | Other unused slots on that cell |
+|---|---:|---:|---:|---|---:|
+| 74 | 2 | 8 | 509 | “finds” before meat | 3 |
+| 76 | 1 | 7 | 549 | “finds” before soup | 4 |
+
+The allocator uses the oldest firing time. A new segment and a free
+slot both have time −1. The first eligible slot with that time wins the tie.
+The common
+cue at step 787 still had ten matching targets on both columns.
+At step 807 four cells changed within the same winning columns.
+The best surviving matches had seven targets, below the nine needed.
+The layer learned the variant again at 810. Both columns had ten
+matching targets when it returned at 887.
+
+Preferring free slots in every such tie recovered the missed forecast
+in shuffle 91 but reduced shuffles 17 and 73 to 15/20 each and shared
+place shuffle 42 to 15/20. Reserving a high empty slot just for the
+first continuation without a fresh prediction left shuffle 91 at
+19/20. Neither change was adopted.
+
+Instead, when the column wins on consecutive inputs, an unmatched
+write uses the last unused, unclaimed slot if available. This includes
+a consecutive win with a fresh prediction. Ordinary writes still take
+the first slot in a tie. No slots are permanently reserved. Matching
+updates, sequence ownership and the policy at capacity are unchanged.
+This applies only with disjoint learning enabled. At step 807 the two
+surviving segments now match 10/10 targets each. Shuffle 31 also
+recovers both missed forecasts at 20 passes.
+
+### Paired results
+
+All runs used network seeds 123/124, training order as shown and
+evaluation shuffle 43. Each run starts from scratch. The four references
+are frozen before five more passes with learning enabled. Each correct
+ending must beat all three alternatives. The four additional orders
+were first tested during this investigation and are now known cases.
+
+| Training shuffle | 20 passes before | 20 passes after | 60 passes before | 60 passes after |
+|---|---:|---:|---:|---:|
+| 42 | 20 | 20 | 20 | 20 |
+| 91 | 19 | 20 | 20 | 20 |
+| 17 | 20 | 20 | 20 | 20 |
+| 73 | 15 | 20 | 20 | 20 |
+| Original four | 74/80 | 80/80 | 80/80 | 80/80 |
+| 5 | 10 | 10 | 10 | 10 |
+| 31 | 18 | 20 | 10 | 10 |
+| 59 | 20 | 20 | — | — |
+| 83 | 20 | 20 | — | — |
+
+Across the eight 20-pass orders the score rose from 142/160 to 150/160.
+The original four at 20 passes covered 267/275 later pool columns,
+up from 250/260. Predictions outside the next word and the later pool
+fell from 369 to 350. At 60 passes coverage fell from 295/300 to
+280/290 and outside predictions rose from 271 to 278. For example,
+shuffle 91 still chose corn correctly but missed column 74 on all
+five corn cues. Shuffle 5 also lost individual hits at 20 passes
+(77/80 to 68/80). The original, longer and mixed fixtures each kept
+40/40 at 20 passes. Shared place remained at 33/40.
+
+### Where extended training still fails
+
+In shuffle 31 the pools were identical on pass 5, distinct on passes
+6–25 and identical again from 26 through 60. Column 72 continued to
+win on “soup” but stopped winning on “finds”. Both references became
+{73, 74, 76}. The loss happens before the distal prediction is scored.
+
+The four shared “finds” inputs are 119, 304, 610 and 706. From the
+end of step 979 to the start of 1039, column 72 won 23 times with
+those bits inactive. Each win cost 0.010. Four weaker updates on
+“finds” restored 0.006 each. Net loss per bit was 0.206.
+
+| Step | Event | Permanence range after update |
+|---|---|---|
+| 979 | Last successful “finds” before soup | 0.450–0.454 |
+| 1025 | “food” in the milk sentence | 0.304–0.308 |
+| 1026 | “near” disconnects all four inputs | 0.294–0.298 |
+| 1038 | “and” before the next soup example | 0.244–0.248 |
+| 1039 | “finds” loses inhibition despite a prediction | 0.250–0.254 |
+
+### Slower decay helps briefly, then hurts forecasts
+
+A separate run reduced both Layer 1 spatial decrements from 0.010
+to 0.008. The short fixture in shuffles 5 and 31 rose to 40/40 at
+20 passes. At 60 passes the same orders scored only 15/40, down from
+20/40 with the normal settings. In shuffle 5 the two pools stayed
+distinct, but the layer predicted only 29/80 target columns and
+missed all ten meat and corn forecasts. In 31 the same two
+pools still merged and only milk was predicted correctly.
+Across all eight 20-pass shuffles the lower decrements scored 160/160,
+but the original four at 60 passes fell from 80/80 to 67/80 and the
+shared-place fixture at 20 passes fell from 33/40 to 30/40. The profile
+retains both original decrements.
+
+### Next investigation
+
+Test whether correctly predicting both wins of a repeated column
+can preserve the earlier input through intervening unrelated wins.
+Check both the loss of 72 in shuffle 31 and its excessive reuse in shuffle 5. Retaining
+every common connection risks making the latter collision worse.
+Track separate cell identities as well as column overlap, and verify
+that a gain persists on fresh training orders and network seeds.
+
+### Reproduction and checks
+
+The paired engine is [htm_flow ef0b97e](https://github.com/calumroy/htm_flow/commit/ef0b97e6262319160d6e4898e5ac16924422aa5c).
+All 49 enabled chat tests and 41 selected engine tests passed in
+groups. The two new engine tests fail against `3a28353`. Shared place,
+mixed length and the disabled-learning controls passed their own
+assertions. The separate collision diagnostic **fails** the normal
+accuracy checks for order 5 at 20 and 60 passes and order 31
+at 60 passes. It is excluded from the enabled test count. These runs
+used GCC Release flags, rebuilt affected sources and one Taskflow worker
+per process.
+
+```sh
+./build/chat_htm_tests --gtest_filter='*LearnsDisjointSuffix*:*OneDistinguishingColumn:*RetainsShortSuffix*:*PredictsCarriedSuffix*'
+./build/chat_htm_tests --gtest_also_run_disabled_tests \
+  --gtest_filter='*ShortSuffixCollisionDiagnosis'
+./build-engine/htm_flow_tests \
+  --gtest_filter='*FirstSharedWinnerRequires*:*ConsecutiveWinKeeps*'
+```
+
 ## Carried cells and missing forecasts, 30 December 2026
 
 **The layer can now learn the cue when a correctly predicted cell stays
@@ -32,7 +205,7 @@ and does not mark the cell predictive. See the
 
 ### Matched runs
 
-“Before” uses chat_htm `fa79b14` with htm_flow `d288632`. Each trial
+“Before” uses chat_htm `7ff8a86` with htm_flow `e03b1e0`. Each trial
 scores the actual prediction after the place word against the four
 frozen reference pools. The five evaluation passes continue learning.
 The order seeds below change training only. Network seeds remain 123/124

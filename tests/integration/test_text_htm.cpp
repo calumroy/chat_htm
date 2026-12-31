@@ -1499,9 +1499,17 @@ TEST(TextHTMIntegration, PredictsLongerSuffixBeforeFirstWord) {
 }
 
 TEST(TextHTMIntegration, LearnsDisjointSuffixBeforeFirstWord) {
-  // Apply the original prediction gate to suffixes with no shared cold winners.
+  // Shuffle 73 previously had no repeated winner for soup after 20 passes.
   run_sentence_trials("sentence_capacity_short_suffix.txt",
-                      {{4, 20, 123}, {4, 20, 123, true, 91}}, SentenceCheck::LearnedPool, 7);
+                      {{4, 20, 123}, {4, 20, 123, true, 91}, {4, 20, 123, true, 73}},
+                      SentenceCheck::LearnedPool, 7);
+}
+
+TEST(TextHTMIntegration, PredictsShortSuffixWithOneDistinguishingColumn) {
+  // In shuffle 31, soup adds a single column to the corn pool.
+  // Before protecting the earlier cue, soup scored only 3/5.
+  run_sentence_trials("sentence_capacity_short_suffix.txt",
+                      {{4, 20, 123, true, 31}}, SentenceCheck::LearnedPool, 7);
 }
 
 TEST(TextHTMIntegration, SeparatesShortSuffixPoolsAfterIncidentalOverlap) {
@@ -1538,6 +1546,16 @@ TEST(TextHTMIntegration, DISABLED_DisjointGeneralisationDiagnosis) {
                       {{4, 20, 123, true, 73}, {4, 20, 123, true, 17},
                        {4, 60, 123}, {4, 60, 123, true, 91},
                        {4, 60, 123, true, 73}, {4, 60, 123, true, 17}}, SentenceCheck::Direct, 7);
+}
+
+TEST(TextHTMIntegration, DISABLED_ShortSuffixCollisionDiagnosis) {
+  // Keep the normal recognition and prediction checks. Shuffle 5 merges
+  // soup and corn early. Shuffle 31 loses its distinguishing column later.
+  run_sentence_trials("sentence_capacity_short_suffix.txt",
+                      {{4, 20, 123, true, 5}, {4, 20, 123, true, 31},
+                       {4, 20, 123, true, 59}, {4, 20, 123, true, 83},
+                       {4, 60, 123, true, 5}, {4, 60, 123, true, 31}},
+                      SentenceCheck::LearnedPool, 7);
 }
 
 TEST(TextHTMIntegration, DISABLED_ShortSuffixSupportDiagnosis) {
