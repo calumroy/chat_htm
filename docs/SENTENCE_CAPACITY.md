@@ -1,8 +1,30 @@
 # What the sentence tests measure
 
-The linked results describe the earlier engine at `bf87bab`. The replacement
-uses observed persistence and a different text profile. The sentence scores
-have not been remeasured.
+The chat build uses [htm_flow at 0a611a4](https://github.com/calumroy/htm_flow/commit/0a611a424b033ebe0bb4e55a04879eec5985a82d).
+Both layers use Taskflow, spatial learning, inhibition and proximal pooling.
+The earlier results at `bf87bab` used different learning rules and settings.
+
+## Full network results
+
+Train for 120 passes with seed 123 and orders 5 and 31. Combine the
+counts from 20 trials per order. The last column measures whether the
+network predicted the ending before receiving its first word.
+
+| Engine | Next input precision | Next input recall | Correct endings |
+|---|---:|---:|---:|
+| Execution fixes, 0a611a4 | 458/480 | 458/480 | 0/40 |
+| Skip allocation without prior learning cells, e137ede | 389/428 | 389/480 | 0/40 |
+| Same change with shuffled potential ranks | 426/493 | 426/480 | 2/40 |
+
+The first two builds each passed 39 of 51 enabled chat tests. The
+allocation change prevented empty segments from displacing context,
+but recall fell in both orders. Keep the earlier engine pinned until
+we understand why. Shuffling helped on one order only. Leave it off.
+
+The [generated input tests](https://github.com/calumroy/htm_flow/blob/experiment/short-sentence-capacity/docs/FULL_STREAMS.md)
+measure predicted columns throughout the stream. The table above scores
+next-input predictions only at the split before “and”.
+A high score on that shared word can hide failure at a branch.
 
 Read the [previous results and failure traces](TEMPORAL_POOLING_INVESTIGATION.md)
 and the [remaining work and constitution review](TEMPORAL_POOLING_FIX_PLAN.md).
