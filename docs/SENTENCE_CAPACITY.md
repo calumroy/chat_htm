@@ -1,5 +1,7 @@
 # What the sentence tests measure
 
+See [layer 2 forecast scores](POOL_SCORES.md) for the paired experiment.
+
 Read the [cell and segment trace](CONTEXT_TRACE.md) for the two training orders.
 
 Before the local pooling experiment the chat build used [htm_flow at 0a611a4](https://github.com/calumroy/htm_flow/commit/0a611a424b033ebe0bb4e55a04879eec5985a82d).
