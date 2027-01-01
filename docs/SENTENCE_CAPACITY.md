@@ -2,11 +2,37 @@
 
 Read the [cell and segment trace](CONTEXT_TRACE.md) for the two training orders.
 
-The chat build uses [htm_flow at 0a611a4](https://github.com/calumroy/htm_flow/commit/0a611a424b033ebe0bb4e55a04879eec5985a82d).
-Both layers use Taskflow, spatial learning, inhibition and proximal pooling.
+Before the local pooling experiment the chat build used [htm_flow at 0a611a4](https://github.com/calumroy/htm_flow/commit/0a611a424b033ebe0bb4e55a04879eec5985a82d).
+Both layers use Taskflow, spatial learning and inhibition. Only the upper layer uses temporal pooling.
 The earlier results at `bf87bab` used different learning rules and settings.
 
-## Full network results
+## Local pooling results
+
+The [two-layer profile](LAYER_SIZING.md) uses the
+[local rule](https://github.com/calumroy/htm_flow/blob/e9283dd88d8ee541d14a198a9e0d3d93a8044b9a/docs/LOCAL_POOLING.md).
+Check recognition before interpreting the forecast. A pool is recognised
+only when its repeated winners match the correct frozen reference with
+a unique highest score. An empty pool or a tie counts as a miss.
+
+| 120 passes | Previous | Local |
+|---|---:|---:|
+| Empty ending pools | 35/40 | 0/40 |
+| Correct ending recognition | 5/40 | 34/40 |
+| Correct early forecasts | 0/40 | 19/40 |
+| Next winner hits | 458/480 | 400/480 |
+| Extra predictions at the next step | 22 | 75 |
+
+Order 5 recognised 20/20 endings and forecast 13. Order 31 recognised
+14/20 and forecast six. The latter burst on 29.5% of winning columns.
+The aggregate score hides an ending that never received a correct
+forecast in order 31. Both tests still fail the original requirements.
+
+At 20 passes the longer endings had 20/40 correct recognitions and no
+correct early forecasts. The generated binary streams also lost recognition.
+Keep the sizing cleanup separate from any decision to adopt the learning
+rule. No universal size or training duration follows from these tests.
+
+## Earlier full network results
 
 Train for 120 passes with seed 123 and orders 5 and 31. Combine the
 counts from 20 trials per order. The last column measures whether the
