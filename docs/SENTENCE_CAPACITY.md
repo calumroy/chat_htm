@@ -1,5 +1,7 @@
 # What the sentence tests measure
 
+Read the [cell and segment trace](CONTEXT_TRACE.md) for the two training orders.
+
 The chat build uses [htm_flow at 0a611a4](https://github.com/calumroy/htm_flow/commit/0a611a424b033ebe0bb4e55a04879eec5985a82d).
 Both layers use Taskflow, spatial learning, inhibition and proximal pooling.
 The earlier results at `bf87bab` used different learning rules and settings.

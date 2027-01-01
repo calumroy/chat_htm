@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <stdexcept>
 #include <iostream>
 #include <map>
 #include <numeric>
@@ -739,6 +741,7 @@ struct ConnectedSegment {
   int column;
   bool pooling;
   std::vector<int> targets;
+  int slot;
 };
 
 std::vector<ConnectedSegment> connected_segments(const htm_flow::HTMLayer& layer) {
@@ -753,7 +756,7 @@ std::vector<ConnectedSegment> connected_segments(const htm_flow::HTMLayer& layer
         // Sequence memory may have reclaimed a segment the pooler once used.
         const bool pooling = query.last_temporal_pooling_update >= 0 &&
                              layer.sequence_segments_time()[slot] < 0;
-        ConnectedSegment segment{col, pooling, {}};
+        ConnectedSegment segment{col, pooling, {}, slot};
         for (const auto& syn : query.synapses) {
           if (!syn.connected) continue;
           const int target = syn.dst_column_y * cfg.num_column_cols + syn.dst_column_x;
@@ -765,6 +768,49 @@ std::vector<ConnectedSegment> connected_segments(const htm_flow::HTMLayer& layer
   }
   return segments;
 }
+
+// Read the live network without advancing it or feeding any labels back.
+// Each row describes one layer after a step. Distal targets are sampled
+// before that step because learning can change them after prediction.
+struct ContextTrace {
+  std::ofstream out;
+  std::vector<ConnectedSegment> before[2];
+
+  ContextTrace() {
+    if (const auto path = std::getenv("CHAT_HTM_CONTEXT_TRACE")) {
+      out.open(path, std::ios::app);
+      if (!out) throw std::runtime_error("Cannot open context trace");
+    }
+  }
+
+  void capture(const TextRuntime& rt) {
+    if (!out.is_open()) return;
+    for (int i = 0; i < 2; ++i) before[i] = connected_segments(rt.region().layer(i));
+  }
+
+  void record(const TextRuntime& rt, int order, int pass, int id, int word) {
+    if (!out.is_open()) return;
+    for (int i = 0; i < 2; ++i) {
+      const auto& layer = rt.region().layer(i);
+      const int width = layer.config().cells_per_column;
+      if (width > 64) throw std::runtime_error("Trace masks support up to 64 cells per column");
+      const auto snap = layer.snapshot();
+      out << order << ' ' << pass << ' ' << id << ' ' << word << ' ' << i << ' '
+          << snap.timestep << ' ' << width << ' ' << layer.config().activation_threshold << ' ' << layer.config().max_segments_per_cell;
+      for (int col = 0; col < layer.num_columns(); ++col) {
+        const auto& m = snap.column_cell_masks[col];
+        if (m.active || m.learning || m.predictive)
+          out << " c" << col << ',' << m.active << ',' << m.learning << ',' << m.predictive;
+      }
+      for (const auto& seg : before[i]) {
+        out << (seg.pooling ? " p" : " s") << seg.slot;
+        for (int target : seg.targets) out << ',' << target;
+      }
+      out << '\n';
+      if (!out) throw std::runtime_error("Context trace write failed");
+    }
+  }
+};
 
 // Recheck the same distal segments with some of the learning cells omitted.
 // This does not step the layer, change its synapses or learn a second predictor.
@@ -804,6 +850,7 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
   // stream. A different previous sentence can legitimately change the cells.
   std::vector<std::map<int, std::uint64_t>> earlier(n);
   std::vector<int> preceding(n);
+  ContextTrace trace;
   if (trial.trace_pass) {
     ASSERT_GT(trial.trace_pass, 1);
     ASSERT_LT(trial.trace_pass, trial.passes);
@@ -811,10 +858,19 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
     for (int j = (trial.trace_pass - 1) * n; j < trial.trace_pass * n; ++j) {
       const int id = stream[j];
       preceding[id] = stream[j - 1];
-      rt.step(split);
+      int position = 0;
+      auto advance = [&](int count) {
+        if (!trace.out.is_open()) return rt.step(count);
+        for (int j = 0; j < count; ++j) {
+          trace.capture(rt);
+          rt.step(1);
+          trace.record(rt, trial.order_seed, trial.trace_pass, id, ++position);
+        }
+      };
+      advance(split);
       const auto snap = top.snapshot();
       for (int col : top.active_column_indices()) earlier[id][col] = snap.column_cell_masks[col].learning;
-      rt.step(lengths[id] - split);
+      advance(lengths[id] - split);
     }
   }
   rt.step((trial.passes - 1 - trial.trace_pass) * words_per_pass);
@@ -850,8 +906,11 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
   for (int j = training_lines - n; j < static_cast<int>(stream.size()); ++j) {
     const bool scoring = j >= training_lines;
     const int id = stream[j];
+    int position = 0;
     const auto advance = [&]() {
+      trace.capture(rt);
       rt.step(1);
+      trace.record(rt, trial.order_seed, j / n + 1, id, ++position);
       if (!scoring) return;
       const auto& winners = top.active_column_indices();
       const auto& times = top.burst_columns_time();
