@@ -27,16 +27,17 @@ def score(lines, reference, split, single):
         order, epoch, label, word, layer, step = map(int, fields[:6])
         if layer != 1 or epoch < reference:
             continue
-        active, predicted = set(), set()
+        active, predicted, cells = set(), set(), set()
         for field in fields[9:]:
             if not field.startswith("c"):
                 break
             col, mask, _, pred = map(int, field[1:].split(","))
             if mask and (not single or mask.bit_count() == 1):
                 active.add(col)
+                cells.update((col, j) for j in range(mask.bit_length()) if mask & (1 << j))
             if pred:
                 predicted.add(col)
-        groups[order, epoch, label].append((word, step, active, predicted))
+        groups[order, epoch, label].append((word, step, active, predicted, cells))
 
     labels = defaultdict(set)
     for order, epoch, label in groups:
@@ -50,11 +51,15 @@ def score(lines, reference, split, single):
     for (order, epoch, label), rows in groups.items():
         if (len(rows) < split + 2 or len(rows) != len(groups[order, reference, label])
                 or any(word != j+1 or step != rows[0][1]+j
-                                    for j, (word, step, _, _) in enumerate(rows))):
+                                    for j, (word, step, _, _, _) in enumerate(rows))):
             raise ValueError("Expected one complete presentation per pass and label")
         sets = [row[2] for row in rows]
         prefix, suffix = pool(sets[:split]), pool(sets[split:])
+        cell_suffix = pool([row[4] for row in rows[split:]])
+        cell_prefix = pool([row[4] for row in rows[:split]])
         if epoch == reference:
+            refs[order, 3][label] = cell_prefix
+            refs[order, 2][label] = cell_suffix
             refs[order, 0][label] = prefix
             refs[order, 1][label] = suffix
             continue
@@ -64,7 +69,16 @@ def score(lines, reference, split, single):
         guess = closest(second, rows[split-1][3])
         correct = closest(second, suffix) == label
         source = closest(first, prefix) == label
+        # Decode only the last active cells before the split. Score the
+        # observed suffix separately, keeping the references fixed.
+        active_guess = closest(refs[order, 2], rows[split-1][4])
+        active_match = closest(refs[order, 2], cell_suffix) == label
         stats = results[order]
+        prefix_guess = closest(refs[order, 3], rows[split-1][4])
+        stats.update(active_prefix=prefix_guess == label,
+                     prefix_joint=prefix_guess == label and active_match)
+        stats.update(active_forecast=active_guess == label, active_recognised=active_match,
+                     active_joint=active_match and active_guess == label)
         stats.update(trials=1, nonempty=bool(suffix), recognised=correct, guesses=guess is not None,
                      forecast=guess == label, joint=correct and guess == label, source=source,
                      both=source and correct, chain=source and correct and guess == label,

@@ -2,6 +2,13 @@
 
 Teach an HTM (Hierarchical Temporal Memory) network to learn and predict patterns in simple text.
 
+We want to recognise a sequence and anticipate its continuation using
+only the active cells in the upper layer. Compare this with predictive
+cells and a control with temporal pooling off. In the lower layer a feature
+can persist without a fresh prediction. Measure newly appearing features,
+false forecasts and bursts separately. Decoding the exact next word is
+a different task. See [sequence tests](docs/POOL_SCORES.md).
+
 ## Overview
 
 This project uses [htm_flow](https://github.com/calumroy/htm_flow) to learn patterns in text. Each step encodes one character or word as a Sparse Distributed Representation (SDR) and sends it to the network.

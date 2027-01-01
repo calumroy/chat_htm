@@ -5,6 +5,14 @@ The 0/40 ending score hid two separate problems. In 35 trials the
 ending had no repeated winner. In one training order, different histories
 also led the network to predict the same cells after “and”.
 
+## How to interpret the scores
+
+The original tables report coverage of all winners. For sequence recognition,
+count only newly active columns in recall. Correctly predicting a continuing
+column earns no entry credit. All false forecasts reduce entry precision.
+A continued burst still counts as a burst. Score complete next-word decoding
+and [upper-layer active cell forecasts](POOL_SCORES.md) separately.
+
 ## Repeat the trace
 
 Use the chat submodule at `0a611a4`. Both layers run through Taskflow

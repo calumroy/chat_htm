@@ -11,9 +11,36 @@ python3 tools/pool_scores.py "$trace" --reference 120 --split 7 --single
 
 The scorer freezes prefix and ending references independently at pass
 120. Each set contains columns that won at least twice within that part.
-The forecast uses only layer 2 predictions made before the ending starts.
+The original forecast uses only layer 2 predictive columns before the ending.
+The active-cell comparison below uses the same instant.
 Use the unique positive best Dice score. Empty sets and ties count as
 misses. Learning continues during five scoring passes.
+
+## Can the current active cells identify the sequence?
+
+At the last prefix word, compare the set of active (column, cell) pairs
+against two frozen references. Each reference contains the cells active
+at least twice in the relevant part of the sentence. Use the same scoring
+rule for ties and empty sets. The scorer sees the labels. The network
+learns continuously without those labels.
+
+| Readout over 40 presentations | Local | Repeated evidence |
+|---|---:|---:|
+| Active cells identify prefix | 18 | 23 |
+| Prefix identified and later cell pool recognised | 18 | 14 |
+| Active cells already match future ending pool | 4 | 7 |
+| Future match and later cell pool recognised | 4 | 3 |
+| Ending cell pool recognised after seeing it | 34 | 27 |
+
+The prefix match identifies a familiar sequence. It could support a forecast
+when that sequence has a unique ending. It cannot establish that a genuinely
+ambiguous prefix predicts a particular ending. Direct similarity to the future
+pool is a stricter and different question. The local rule produced 4/20
+direct matches for order 5 and 0/20 for order 31. Bursts are included.
+These saved traces lack a matched pooling-off control, so they cannot
+establish how much temporal pooling helped.
+
+## Predictive columns and repeated winners
 
 | Layer 2 across both orders | Local | Repeated evidence |
 |---|---:|---:|

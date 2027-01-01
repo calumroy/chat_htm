@@ -883,6 +883,7 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
   // Compare the native prediction with both the first input and the whole pool.
   // Measure split sensitivity on the same stream one and two words later.
   int predicted_count = 0, pooling_count = 0;
+  int entry_hits = 0, entries = 0;
   int next_hits = 0, next_count = 0, after_first = 0, after_second = 0;
   int below = 0, lost = 0, predicted_below = 0, predicted_lost = 0;
   std::map<int, int> target_overlap, target_potential, winner_overlap;
@@ -966,6 +967,7 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
       repeated_cells.resize(top.num_columns());
     }
     std::vector<int> prediction;
+    std::vector<bool> previous_winners(top.num_columns());
     std::vector<int> pooling_support(top.num_columns(), -1), sequence_support(top.num_columns(), -1);
     if (scoring) {
       lower_split.record(rt.region().layer(0), id);
@@ -976,6 +978,7 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
       for (int col = 0; col < top.num_columns(); ++col) {
         const auto& mask = snap.column_cell_masks[col];
         if (mask.predictive) prediction.push_back(col);
+        previous_winners[col] = mask.active != 0;
         if (collision) cue[col] = mask.predictive;
         for (int cell = 0; cell < cfg.cells_per_column; ++cell) {
           const auto bit = std::uint64_t{1} << cell;
@@ -1076,7 +1079,12 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
           upper_first.record(top, id);
           for (int col : top.active_column_indices()) {
             ++winner_overlap[overlap[col]];
-            next_hits += std::binary_search(prediction.begin(), prediction.end(), col);
+            const bool hit = std::binary_search(prediction.begin(), prediction.end(), col);
+            if (!previous_winners[col]) {
+              ++entries;
+              entry_hits += hit;
+            }
+            next_hits += hit;
             ++next_count;
           }
         } else {
@@ -1164,7 +1172,9 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
   for (auto [value, count] : winner_overlap) std::cout << " " << value << ":" << count;
   std::cout << '\n';
   // Later pool hits are extra predictions when judged against the next input.
-  std::cout << "Next-input precision=" << next_hits << "/" << predicted_count
+  std::cout << "Entry precision=" << entry_hits << "/" << entry_hits + predicted_count - next_hits
+            << " entry recall=" << entry_hits << "/" << entries
+            << " full precision=" << next_hits << "/" << predicted_count
             << " recall=" << next_hits << "/" << next_count
             << " new/continued bursts over scoring stream=" << new_bursts << "/" << continued_bursts << '\n';
   std::cout << "Predicted columns=" << predicted_count << " by pooling=" << pooling_count
@@ -1181,7 +1191,8 @@ void check_direct_predictions(TextRuntime& rt, const Trial& trial, const std::ve
     EXPECT_GT(pooling_predictions, copied);
     EXPECT_GT(pooling_predictions, sequence_predictions);
     EXPECT_GE(pooling_predictions, 4 * n);
-    EXPECT_GE(next_hits, 0.9 * next_count);
+    EXPECT_GT(entries, 0);
+    EXPECT_GE(entry_hits, 0.9 * entries);
   }
   std::cout << "Direct prediction, pooling=" << trial.pooling << " order=" << trial.order_seed
             << " seed=" << trial.seed << " passes=" << trial.passes
@@ -1607,7 +1618,7 @@ TEST(TextHTMIntegration, RecognisesBothPhrasesWithoutSustainedBursting) {
   // 2. Check the same segments with repeated learning cells only, then without them.
   // 3. Count predictions from pooling and sequence segments separately.
   // Require >=4/5 for each ending, a pooling advantage, >=90% next-word
-  // winner recall and <=10% bursts. No external forecaster runs here.
+  // newly active winner recall and <=10% bursts. No external forecaster runs here.
   run_sentence_trials("sentence_capacity_complex.txt", {{4, 20, 123}, {4, 20, 123, true, 91}},
                       SentenceCheck::DirectAccuracy, 7);
 }
