@@ -1,16 +1,10 @@
-# Two-Layer Word-Row Text HTM Configuration
-# Layer 0: word-row sensory layer (same as word_rows_text.yaml).
-# Layer 1: abstraction layer with global receptive fields and aggressive
-#           temporal pooling to build stable word-sequence representations.
-
+# Learn sequences in the sensory layer. Pool them in the upper layer.
 text:
   mode: word_rows
 
 encoder:
   letter_bits: 8
   alphabet: "abcdefghijklmnopqrstuvwxyz"
-
-enable_feedback: false
 
 layers:
   # Layer 0 - Sensory layer (one row per character position in the word)
@@ -22,18 +16,11 @@ layers:
       rows: 5
       cols: 56
     overlap:
-      pot_width: 216
-      pot_height: 1
+      pot_width: full
       center_pot_synapses: true
-      connected_perm: 0.3
       min_overlap: 4
-      min_potential_overlap: 1
-      wrap_input: true
     inhibition:
       width: 36
-      height: 1
-      desired_local_activity: 1
-      strict_local_activity: false
     spatial_learning:
       permanence_inc: 0.08
       permanence_dec: 0.04
@@ -45,37 +32,25 @@ layers:
       max_segments_per_cell: 3
       max_synapses_per_segment: 12
       min_num_syn_threshold: 2
-      new_syn_permanence: 0.3
-      connect_permanence: 0.2
       activation_threshold: 2  # Match the minimum support for sequence learning in this sparse layer.
       permanence_inc: 0.08
       permanence_dec: 0.04
     temporal_pooling:
       enabled: false
 
-  # Layer 1 - Abstraction layer with wide receptive fields over Layer 0.
-  # pot_width covers the full column width (168) and pot_height covers all
-  # 5 rows so every Layer 1 column can potentially connect to any Layer 0
-  # column. Temporal pooling is kept enabled from the start, but tuned to be
-  # distal-dominant and low-pressure on proximal synapses so it does not
-  # create a burst spike while sequence memory is still forming.
+  # Use the full lower output and compete across the whole layer.
   - name: Layer1_Abstraction
     columns:
       rows: 5
       cols: 40
     overlap:
-      pot_width: 168
-      pot_height: 5
+      pot_width: full
+      pot_height: full
       center_pot_synapses: true
-      connected_perm: 0.3
-      min_overlap: 3
-      min_potential_overlap: 1
-      wrap_input: true
     inhibition:
-      width: 40
-      height: 5
+      width: full
+      height: full
       desired_local_activity: 12
-      strict_local_activity: false
     spatial_learning:
       permanence_inc: 0.06
       permanence_dec: 0.01
@@ -85,17 +60,13 @@ layers:
       unique_sequence_targets: true
       cells_per_column: 4
       max_segments_per_cell: 6
-      max_synapses_per_segment: 20
       min_num_syn_threshold: 3
       new_syn_permanence: 0.1
-      connect_permanence: 0.2
-      activation_threshold: 6
       permanence_inc: 0.06
       permanence_dec: 0.04
     temporal_pooling:
       enabled: true
       spatial_permanence_inc: 0.12
-      active_predict_proximal_scale: 0.25
       prev_predict_proximal_scale: 0.5
       sequence_permanence_inc: 0.21
       sequence_permanence_dec: 0.002
