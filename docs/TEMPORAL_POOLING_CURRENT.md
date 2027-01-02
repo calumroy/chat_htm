@@ -1,103 +1,80 @@
-# Temporal pooling: why the network predicts the wrong ending
+# Why the network predicts both endings
 
-2 January 2027
+**Layer 2 can tell two paths apart and still predict both endings.**
+In the first error we traced, four shared cells activated three groups
+of connections for the wrong ending. Other cells still represented the
+right path. The network predicted all six correct columns and three extra
+ones.
 
-**The network can predict the next step correctly and still lose the
-clue it needs two steps later.** We have seen where that clue disappears
-in one example. We do not yet know why some changes that help the first
-layer make the next layer less accurate.
-
-## What the network needs to remember
-
-Consider two sequences from the [text test](../tests/test_data/sentence_capacity_short_suffix.txt):
-
-- `camp → and → finds → meat`
-- `home → and → finds → milk`
-
-Stop after “finds”. Both sequences end in “and finds”. To predict
-“meat” or “milk”, the network still needs to know which place it saw.
-Predicting both covers the right answer but adds a wrong one every time.
-Recognising “milk” after it arrives is easier than predicting it beforehand.
-
-Temporal pooling means keeping some cells active across several inputs.
-That gives the network a way to remember the place while it reads the
-next words. The challenge is deciding which differences matter.
+## What should the network remember?
 
 Imagine two machines that send different startup signals, then the same
 three readings. If one heats up next and the other cools down, the startup
-signal matters. If both follow the same cycle from then on, they can share
-the same cells. Keeping every history separate would waste memory.
+signal matters. If both follow the same cycle from then on, separating
+them wastes memory. If the next state is chosen at random, remembering
+the startup signal cannot tell the network which state comes next.
 
-## Where the clue disappeared
+Temporal pooling should keep useful activity across several readings.
+We want to predict the next features before they arrive. Recognising
+them afterwards without a burst is a separate measure. A continuing
+feature can stay active without earning another prediction hit.
 
-In [one recorded run](CONTEXT_ALLOCATION.md#what-failed-on-pass-123),
-the first layer used different cells for “camp” and “home”. Then:
+## Where can information disappear?
 
-1. On “and”, cell 89 detected “camp” through one group of connections
-   and “home” through another. Both groups correctly predicted “and”.
-2. Other cells could see that cell 89 was active. They could not see
-   which group had activated it. The other two cells for “and” also
-   matched on both paths.
-3. On “finds”, both paths again used the same five cells. A prediction
-   based only on those cells could no longer distinguish the two places.
+The [text investigation](CONTEXT_ALLOCATION.md) showed that different
+groups of connections can activate the same cell on different paths.
+The next layer sees the active cell. It cannot see which connections
+activated it. If the rest of the activity also matches, the next layer
+needs to retain an earlier difference.
 
-This happened on one of five scoring passes. It does not show that the
-network permanently forgot either path. It also cannot explain a wrong
-forecast made **before** “and”. At that point the upper layer could still
-tell the places apart.
+The [two-layer investigation](../htm_flow/docs/UPPER_PREDICTION.md)
+found a second problem. The active cells can differ while a segment
+receives enough shared inputs to make a wrong prediction. In that case,
+allocating a different lower cell may leave the wrong prediction intact.
 
-## Why we have not changed the learning rule
+## Why keep the current learning rule?
 
-The lower layer learns which cells to activate for each input. The upper
-layer receives those cells and learns patterns across several inputs.
-Changing the lower layer changes what the upper layer has to learn.
+We [tested six allocation rules](../htm_flow/docs/ALLOCATION_TRANSFER.md).
+One protected connections that recently made correct predictions.
+With that change in layer 1 alone, the network predicted more of the
+new winners in layer 1. Layer 2 missed more and made more false forecasts.
 
-We [tested six ways to choose cells](../htm_flow/docs/ALLOCATION_TRANSFER.md).
-One protected connections that had recently made correct predictions.
-It improved early text forecasts from 19 to 23 out of 40.
+| Different endings, 240 decisions | Current | Protect recent success |
+|---|---:|---:|
+| Layer 1 new winners predicted | 85.5% | 91.8% |
+| Layer 2 new winners predicted | 97.8% | 84.4% |
+| Layer 2 false forecasts | 212 | 488 |
+| Layer 2 new winners that burst | 29 | 206 |
 
-On a separate test with different endings, that rule also helped the
-lower layer. It correctly predicted 91.8% of newly active groups of cells,
-up from 85.5%. But with **only the lower rule changed**, the upper layer
-made 488 false predictions instead of 212. All six alternatives missed
-more of the expected activity and made a higher proportion of wrong
-predictions in the upper layer on this test.
+Layer 1 reproduced the same active cells more often when a path
+returned after its competitor. Layer 2 reproduced them less often.
+Swapping the lower signals for the last seven inputs before the first
+extra error left each network's forecast unchanged. Earlier learning
+mattered in that case. The trial helped on one larger network and hurt
+on others. We kept the existing rule.
+
+A partial match can signal trouble. On a fresh input stream, a segment
+that fired with a subset of its earlier successful inputs made 34 wrong
+forecasts out of 40 eligible cases. With twice as many columns and the
+same number of winners, it made 36 wrong forecasts out of 122. Blocking
+every partial match would lose 86 forecasts of columns that won.
 
 ## What to investigate next
 
-**First, trace one extra false prediction in the upper layer.** Run the
-same inputs twice. Change only the lower rule that protected recent
-successes. Keep the upper learning rule, starting conditions and input
-order the same. Let both networks keep learning.
+Trace the inputs to an upper segment from the time it forms. Compare
+which cells are present when its prediction succeeds and when it fails.
+Check whether cells that distinguish the paths were available, whether
+the segment connected to them, and whether those connections survived.
+When exactly the same sources predict both outcomes, look further back
+for the last useful difference.
 
-1. **Did the same path change?** Show path A, then B, then A again.
-   Find the first step where the two runs choose different lower cells
-   for learning. Check whether that changes the cells the upper layer
-   actually receives. A different internal choice may leave the output
-   unchanged.
-2. **Did different paths become identical?** Compare A and B just before
-   their endings. If the lower layer sends the same cells, work backwards
-   to the last step where they differed. Repeat with common endings to
-   check when sharing is harmless.
-3. **Did the upper layer lose a useful connection?** If the lower signals
-   remain distinct and repeat reliably, follow them into the upper layer.
-   Check whether it stopped using the old cells, replaced a connection,
-   or learned to predict both endings. Compare with pooling switched off.
-4. **Does the clue predict the future on new data?** Check later visits
-   that were not used to select the clue. Include cases where the same
-   history leads to a random ending. No extra cells can predict a random
-   choice from that history.
-
-## What would count as a fix?
-
-The network must predict more correct continuations without adding false
-alarms or losing familiar paths after learning new ones. Test new text,
+Test any proposed distinction on later visits. Include common endings
+and random choices. Reject a change that reduces false predictions by
+missing familiar continuations or causing more bursts. Test new text,
 binary events and noisy motion signals. Vary the training order, network
-size and number of shared steps. Score predictions before the answer
-arrives. Check recognition afterwards as a separate result.
+size and number of shared steps.
 
 Follow the [HTM Flow constitution](../htm_flow/docs/HTM_FLOW_CONSTITUTION.md).
 Cells may use their own connections, activity and prediction results.
-Only the test may know the path names, expected endings or where a
-sequence starts. The learner must work on a continuous stream without
-those hints.
+Only the test may know path names, expected endings or where a sequence
+starts. The learner receives a continuous stream without those hints.
