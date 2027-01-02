@@ -1,5 +1,8 @@
 # Temporal pooling review and next work
 
+For the 2 January checkout, see [why cell 89 represented two histories](CONTEXT_ALLOCATION.md).
+The review below covers an earlier engine and the first eight principles.
+
 Read the [measurements and traces](TEMPORAL_POOLING_INVESTIGATION.md) and
 [scoring guide](SENTENCE_CAPACITY.md) before comparing experiments.
 
