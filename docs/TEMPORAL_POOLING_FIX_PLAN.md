@@ -1,6 +1,7 @@
 # Temporal pooling review and next work
 
-For the 2 January checkout, see [why cell 89 represented two histories](CONTEXT_ALLOCATION.md).
+Start with the [current problem and next tests](TEMPORAL_POOLING_CURRENT.md).
+For the detailed trace, see [why cell 89 represented two histories](CONTEXT_ALLOCATION.md).
 The review below covers an earlier engine and the first eight principles.
 
 Read the [measurements and traces](TEMPORAL_POOLING_INVESTIGATION.md) and

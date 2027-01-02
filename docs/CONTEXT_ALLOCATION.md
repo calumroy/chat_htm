@@ -15,6 +15,11 @@ The [follow-up replay](CONTEXT_EVIDENCE.md) tests whether earlier activity
 can identify wrong forecasts before the next input arrives. It also shows
 why rare histories can make random outcomes look predictable.
 
+The [live allocation tests](../htm_flow/docs/ALLOCATION_TRANSFER.md)
+compare six local rules on text, binary events and moving signals. The
+rule that helped most on text hurt prediction when different paths led
+to the same outcome.
+
 ## Why cell 89 represented both histories
 
 The [short text test](../tests/test_data/sentence_capacity_short_suffix.txt)

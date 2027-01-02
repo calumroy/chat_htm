@@ -1,5 +1,8 @@
 # Temporal pooling investigation
 
+Start with the [current problem and next tests](TEMPORAL_POOLING_CURRENT.md).
+The results below describe an earlier version of the learner.
+
 Updated 31 December 2026 on `experiment/short-sentence-capacity`.
 [Scoring and commands](SENTENCE_CAPACITY.md) · [Constitution review and next work](TEMPORAL_POOLING_FIX_PLAN.md)
 
